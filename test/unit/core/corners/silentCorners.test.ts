@@ -88,10 +88,16 @@ describe('RFC 1321 MD5', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// 2. 全仓零 blueimp-md5 导入守卫
+// 2. 全仓零 blueimp-md5 / twgl.js 依赖守卫
 // ---------------------------------------------------------------------------------------------
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const THIS_FILE = fileURLToPath(import.meta.url);
+// 这些文件本身就是守卫：用例名/断言里必须出现被禁字样，扫描时跳过。
+const GUARD_FILES = new Set([
+    THIS_FILE,
+    path.join(repoRoot, 'test', 'unit', 'visualizer', 'soraBackground.test.ts'),
+]);
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.cjs', '.mjs', '.js', '.jsx']);
 const SKIPPED_DIRS = new Set(['node_modules', '.git', 'dist', 'out', 'build', '.vite']);
 
@@ -102,19 +108,27 @@ const collectSourceFiles = (dir: string): string[] => {
         if (entry.isDirectory()) {
             if (SKIPPED_DIRS.has(entry.name)) continue;
             files.push(...collectSourceFiles(full));
-        } else if (SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
+        } else if (SOURCE_EXTENSIONS.has(path.extname(entry.name)) && !GUARD_FILES.has(full)) {
             files.push(full);
         }
     }
     return files;
 };
 
-describe('zero blueimp-md5 imports', () => {
-    it('src/ and electron/ carry no blueimp-md5 references', () => {
-        const roots = [path.join(repoRoot, 'src'), path.join(repoRoot, 'electron')];
-        const offenders = roots
+const ZERO_IMPORT_ROOTS = [path.join(repoRoot, 'src'), path.join(repoRoot, 'electron'), path.join(repoRoot, 'test')];
+
+describe('zero banned dependency imports', () => {
+    it('src/, electron/ and test/ carry no blueimp-md5 references', () => {
+        const offenders = ZERO_IMPORT_ROOTS
             .flatMap(collectSourceFiles)
             .filter((file) => readFileSync(file, 'utf8').includes('blueimp-md5'));
+        expect(offenders).toEqual([]);
+    });
+
+    it('src/, electron/ and test/ carry no twgl.js references', () => {
+        const offenders = ZERO_IMPORT_ROOTS
+            .flatMap(collectSourceFiles)
+            .filter((file) => readFileSync(file, 'utf8').includes('twgl.js'));
         expect(offenders).toEqual([]);
     });
 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import md5 from 'blueimp-md5';
+import { md5Hex } from '../../../src/core/kernel/md5';
 import type { FoliumSourcePageStore } from '@folia/folium';
 import { createFoliumSourceError } from '@/mods/folium/sources/errors';
 import { createDesktopKugouTransport, createWebKugouTransport, type KugouTransport } from '../../../sources/kugou/core/kugouTransport';
@@ -49,7 +49,7 @@ const desktop = (handlers: Record<string, Handler> = {}) => {
 const relayUrl = (url: string) => `/api/lyric-proxy?url=${encodeURIComponent(url)}`;
 const web = (apiBase = 'https://kugou.example.test'): KugouTransport => createWebKugouTransport(
     { call: () => Promise.reject(new Error('the web build has no main entry')), error: createFoliumSourceError, pageStore },
-    { apiBase, md5: text => md5(text), relayUrl },
+    { apiBase, md5: text => md5Hex(text), relayUrl },
 );
 
 describe('KuGou transports', () => {

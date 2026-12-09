@@ -10,10 +10,6 @@ const TTML_TIME_HMS = /^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d{1,3})?)$/;
 const TTML_TIME_MINUTES = /^(\d+):(\d{1,2}(?:\.\d{1,3})?)$/;
 const XML_ENTITY_PATTERN = /&(?:#x([0-9a-fA-F]+);|#([0-9]+);|(lt|gt|quot|apos|amp);)/g;
 const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
-const CDATA_PATTERN = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
-const XML_TAG_PATTERN = /<[^>]*>/g;
-const P_OPEN_PATTERN = /<p(?=[\s>/])/gi;
-const P_CLOSE_PATTERN = /<\/p>/gi;
 
 export interface LyricLine {
     startMs: number;
@@ -40,27 +36,16 @@ function fail(field: string, message: string, fixExample: string, code: FoliaErr
 }
 
 function assertNonBlank(value: unknown, field: string): asserts value is string {
-    if (typeof value !== 'string' || value.trim().length === 0) {
-        fail(field, `${field} must be a non-blank string`, `{ "${field}": "text" }`);
-    }
+    if (typeof value !== 'string' || value.trim().length === 0) fail(field, `${field} must be a non-blank string`, `{ "${field}": "text" }`);
 }
 
 function assertBytes(value: string, maxBytes: number, field: string): void {
-    const bytes = TEXT_ENCODER.encode(value).byteLength;
-    if (bytes > maxBytes) {
-        throw new FoliaContractError({
-            code: 'PAYLOAD_TOO_LARGE',
-            field,
-            message: `${field} exceeds the ${maxBytes} byte budget`,
-            fixExample: 'Split the input or raise the byte budget.',
-        });
-    }
+    if (TEXT_ENCODER.encode(value).byteLength <= maxBytes) return;
+    throw new FoliaContractError({ code: 'PAYLOAD_TOO_LARGE', field, message: `${field} exceeds the ${maxBytes} byte budget`, fixExample: 'Split the input or raise the byte budget.' });
 }
 
 function assertTimestamp(value: unknown, field: string): asserts value is number {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-        fail(field, `${field} must be a finite non-negative millisecond timestamp`, `{ "${field}": 1000 }`);
-    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) fail(field, `${field} must be a finite non-negative millisecond timestamp`, `{ "${field}": 1000 }`);
 }
 
 // 对乱序输入稳定排序（排序键 startMs + 原始下标），NaN/Inf/负时间戳直接结构化拒绝。
@@ -228,12 +213,41 @@ function readAttr(tag: string, name: string): string | null {
     return match === null ? null : match[2];
 }
 
-// 抽取 <p> 内容：CDATA 段原样保留字面文本，其余文本剥离嵌套标签并单趟实体解码。
+// 跳过 lt 处的注释或 CDATA，返回块结束后的位置；普通标签返回 -1。未闭合的注释/CDATA 结构化拒绝。
+function skipBlock(xml: string, lt: number): number {
+    if (!xml.startsWith('<!--', lt) && !xml.startsWith('<![CDATA[', lt)) return -1;
+    const cdata = xml.startsWith('<![CDATA[', lt);
+    const end = xml.indexOf(cdata ? ']]>' : '-->', lt + (cdata ? 9 : 4));
+    return end === -1 ? fail('xmlText', `TTML ${cdata ? 'CDATA' : 'comment'} must close`, cdata ? '<![CDATA[词]]>' : '<!-- 注释 -->', 'PARSE_ERROR') : end + 3;
+}
+
+// 找下一处 <p（closing 时找 </p>），跳过注释与 CDATA；无更多则 -1。
+function findPTag(xml: string, from: number, closing: boolean): number {
+    const needle = closing ? '</p' : '<p';
+    for (let pos = from; pos < xml.length; pos += 1) {
+        const lt = xml.indexOf('<', pos);
+        if (lt === -1) return -1;
+        const block = skipBlock(xml, lt);
+        if (block !== -1) { pos = block - 1; continue; }
+        if (xml.slice(lt, lt + needle.length).toLowerCase() === needle && /[\s/>]/.test(xml[lt + needle.length])) return lt;
+        pos = lt;
+    }
+    return -1;
+}
+
+// 抽取 <p> 内容：跳过注释、CDATA 原样保留、<br> 转 \n、其余标签剥离、实体单趟反转义。
 function extractTtmlText(content: string): string {
-    let out = '';
-    const parts = content.split(CDATA_PATTERN);
-    for (let i = 0; i < parts.length; i += 1) {
-        out += i % 2 === 0 ? decodeXmlEntities(parts[i].replace(XML_TAG_PATTERN, '')) : parts[i];
+    let out = '', pos = 0;
+    while (pos < content.length) {
+        const lt = content.indexOf('<', pos);
+        if (lt === -1) return out + decodeXmlEntities(content.slice(pos));
+        out += decodeXmlEntities(content.slice(pos, lt));
+        const block = skipBlock(content, lt);
+        if (block !== -1) { if (content.startsWith('<![CDATA[', lt)) out += content.slice(lt + 9, block - 3); pos = block; continue; }
+        const gt = content.indexOf('>', lt);
+        if (gt === -1) return out + decodeXmlEntities(content.slice(lt));
+        if (content[lt + 1] !== '/' && /^br\s*\/?$/i.test(content.slice(lt + 1, gt).trim())) out += '\n';
+        pos = gt + 1;
     }
     return out;
 }
@@ -265,22 +279,14 @@ export function parseTtmlToFlat(xmlText: string): LyricsFlat {
     }
     const lines: LyricLine[] = [];
     let pos = 0;
-    while (pos < xmlText.length) {
-        P_OPEN_PATTERN.lastIndex = pos;
-        const openMatch = P_OPEN_PATTERN.exec(xmlText);
-        if (openMatch === null) break;
-        const open = openMatch.index;
+    let open = findPTag(xmlText, pos, false);
+    while (open !== -1) {
         const tagEnd = xmlText.indexOf('>', open);
         if (tagEnd === -1) fail('xmlText', 'TTML <p> tag must close with >', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
         const tag = xmlText.slice(open, tagEnd + 1);
-        if (tag.trimEnd().endsWith('/>')) {
-            pos = tagEnd + 1;
-            continue;
-        }
-        P_CLOSE_PATTERN.lastIndex = tagEnd + 1;
-        const closeMatch = P_CLOSE_PATTERN.exec(xmlText);
-        if (closeMatch === null) fail('xmlText', 'TTML <p> element must be closed by </p>', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
-        const close = closeMatch.index;
+        if (tag.trimEnd().endsWith('/>')) { pos = tagEnd + 1; open = findPTag(xmlText, pos, false); continue; }
+        const close = findPTag(xmlText, tagEnd + 1, true);
+        if (close === -1) fail('xmlText', 'TTML <p> element must be closed by </p>', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
         const begin = readAttr(tag, 'begin');
         const end = readAttr(tag, 'end');
         if (begin === null || end === null) {
@@ -292,6 +298,7 @@ export function parseTtmlToFlat(xmlText: string): LyricsFlat {
         const text = extractTtmlText(xmlText.slice(tagEnd + 1, close)).trim();
         if (text !== '') lines.push({ startMs: beginMs, endMs: endMs, text });
         pos = close + 4;
+        open = findPTag(xmlText, pos, false);
     }
     if (lines.length === 0) {
         fail('xmlText', 'TTML must contain at least one <p begin="..." end="..."> line', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');

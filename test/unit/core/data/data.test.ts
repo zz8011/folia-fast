@@ -372,6 +372,20 @@ describe('LyricsFlat + monotonic cursor', () => {
         expect(parseTtmlToFlat('<p begin="0s" end="1s">&#x26;#38;</p>').texts[0]).toBe('&#38;');
     });
 
+    it('lexically skips comments and CDATA, including fake <p> tags inside them', () => {
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">a<!-- fake </p> -->b</p>').texts).toEqual(['ab']);
+        expect(parseTtmlToFlat('<!-- <p begin="9s" end="10s">fake</p> --><p begin="0s" end="1s">real</p>').texts).toEqual(['real']);
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">A<![CDATA[<p>not a line</p>]]>B</p>').texts).toEqual(['A<p>not a line</p>B']);
+        expect(capture(() => parseTtmlToFlat('<p begin="0s" end="1s">a<!-- unclosed</p>')).code).toBe('PARSE_ERROR');
+        expect(capture(() => parseTtmlToFlat('<p begin="0s" end="1s">a<![CDATA[unclosed</p>')).code).toBe('PARSE_ERROR');
+    });
+
+    it('turns <br> (any case or self-closing form) into newlines and strips other tags', () => {
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">a<br>b</p>').texts).toEqual(['a\nb']);
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">a<BR/>b<br />c</p>').texts).toEqual(['a\nb\nc']);
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">a<span>b</span>c</p>').texts).toEqual(['abc']);
+    });
+
     it('keeps __proto__ out of Object.prototype and rejects oversized TTML', () => {
         parseTtmlToFlat('<p begin="0s" end="1s">{"__proto__":{"polluted":true}}</p>');
         expect(Object.getOwnPropertyNames(Object.prototype)).not.toContain('polluted');
