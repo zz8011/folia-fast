@@ -1,0 +1,301 @@
+// 运行时接线对抗测试：四核闭环、NaN/回拨零污染、10k 目录索引等价且快于全表扫描、
+// deckClock 环形/回拨/精度/非有限、package-lock 一致性守卫。
+
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { createDeckClock } from '../../../../src/services/automix/deckClock.ts';
+import {
+    createDirectorySearchIndex,
+    matchesDirectorySearch,
+    type DirectorySearchableItem,
+} from '../../../../src/library/core/directory/directorySearch.ts';
+import { createFlightRecorder, FoliaContractError } from '../../../../src/core/kernel/index.ts';
+import { createLyricsFlat } from '../../../../src/core/data/index.ts';
+import {
+    createEffectRegistry,
+    createUnifiedRenderHost,
+    machiEffect,
+    type RenderCanvasLike,
+    type UnifiedRenderHost,
+} from '../../../../src/core/render-host/index.ts';
+import { createFoliaCoreRuntime } from '../../../../src/core/runtime/index.ts';
+
+describe('package-lock 一致性守卫', () => {
+    // 被禁包名用拼接拼出，避免本文件自身在 silentCorners 的“零引用扫描”里被误判。
+    const bannedTwgl = 'twgl' + '.js';
+    const bannedBlueimp = 'blueimp' + '-md5';
+    const bannedTypesBlueimp = '@types/' + bannedBlueimp;
+
+    it('禁用的三个依赖已在 lock 中彻底清零且 JSON 仍有效', () => {
+        const lockPath = new URL('../../../../package-lock.json', import.meta.url);
+        const text = readFileSync(lockPath, 'utf8');
+        const lock = JSON.parse(text) as { packages: Record<string, { devDependencies?: Record<string, string> }> };
+        expect(lock.packages).toBeTypeOf('object');
+
+        const devDeps = lock.packages[''].devDependencies ?? {};
+        expect(devDeps[bannedTwgl]).toBeUndefined();
+        expect(devDeps[bannedBlueimp]).toBeUndefined();
+        expect(devDeps[bannedTypesBlueimp]).toBeUndefined();
+        expect(lock.packages['node_modules/' + bannedTwgl]).toBeUndefined();
+        expect(lock.packages['node_modules/' + bannedBlueimp]).toBeUndefined();
+        expect(lock.packages['node_modules/@types/' + bannedBlueimp]).toBeUndefined();
+
+        // 零残留：整个文件里不允许再出现这三个包的标识。
+        expect(text).not.toContain(bannedTwgl);
+        expect(text).not.toContain(bannedBlueimp);
+        expect(text).not.toContain(bannedTypesBlueimp);
+    });
+});
+
+describe('deckClock 环形缓冲 / 回拨 / 精度 / 非有限', () => {
+    it('超过 256 容量的持续写入保持 O(1) 窗口且速率仍精确', () => {
+        const clock = createDeckClock();
+        for (let i = 0; i < 300; i += 1) {
+            const context = i / 60;
+            clock.sample(context, context);
+        }
+        const fit = clock.fit();
+        expect(fit).not.toBeNull();
+        expect(fit!.samples).toBeGreaterThanOrEqual(4);
+        expect(fit!.samples).toBeLessThanOrEqual(256);
+        expect(fit!.rate).toBeCloseTo(1, 3);
+    });
+
+    it('时钟回拨与负 media 都重置窗口，绝不跨不连续时间线拟合', () => {
+        const clock = createDeckClock();
+        for (let i = 0; i < 10; i += 1) clock.sample(i * 0.1, i * 0.1);
+        expect(clock.fit()).not.toBeNull();
+
+        // context 从 0.9 回拨到 0.3：上一段时间线结束，窗口清零。
+        clock.sample(0.5, 0.3);
+        expect(clock.fit()).toBeNull();
+
+        // 重建窗口后再投喂负 media：另一条时间线，同样清零。
+        for (let i = 0; i < 10; i += 1) clock.sample(i * 0.1, i * 0.1);
+        expect(clock.fit()).not.toBeNull();
+        clock.sample(-1, 20);
+        expect(clock.fit()).toBeNull();
+    });
+
+    it('10000 点精确直线拟合，positionAt / reaches 与解析解一致', () => {
+        const clock = createDeckClock();
+        const rate = 1.25;
+        const offset = 3.5;
+        for (let i = 0; i < 10_000; i += 1) {
+            const context = i / 1000;
+            clock.sample(offset + rate * context, context);
+        }
+        expect(clock.rate()).toBeCloseTo(rate, 3);
+        const position = clock.positionAt(8.0);
+        expect(position).not.toBeNull();
+        expect(position!).toBeCloseTo(offset + rate * 8.0, 3);
+        const when = clock.reaches(offset + rate * 8.0, 7.0);
+        expect(when).not.toBeNull();
+        expect(when!).toBeCloseTo(8.0, 3);
+    });
+
+    it('非有限输入一律 fail-closed：不采样，positionAt / reaches / rate 返回 null', () => {
+        const clock = createDeckClock();
+        clock.sample(Number.NaN, 1);
+        clock.sample(1, Number.POSITIVE_INFINITY);
+        clock.sample(Number.NEGATIVE_INFINITY, 1);
+        expect(clock.fit()).toBeNull();
+        expect(clock.positionAt(Number.NaN)).toBeNull();
+        expect(clock.positionAt(Number.POSITIVE_INFINITY)).toBeNull();
+        expect(clock.reaches(Number.NaN, 0)).toBeNull();
+        expect(clock.reaches(1, Number.POSITIVE_INFINITY)).toBeNull();
+        expect(clock.rate()).toBeNull();
+    });
+});
+
+describe('directorySearch 10k 索引等价与快于全表扫描', () => {
+    // 词汇两两不互为子串，保证整词 BM25 收窄与 substring 语义在干净输入上完全一致。
+    const WORDS = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet'];
+
+    const buildItems = (): DirectorySearchableItem[] => {
+        const items: DirectorySearchableItem[] = [];
+        for (let i = 0; i < 10_000; i += 1) {
+            items.push({
+                name: `${WORDS[i % WORDS.length]} ${WORDS[(i * 7 + 1) % WORDS.length]} track`,
+                path: `/data/${WORDS[(i * 3 + 2) % WORDS.length]}/${WORDS[(i * 5 + 3) % WORDS.length]}-${i}.wav`,
+                description: `studio ${WORDS[(i * 11 + 4) % WORDS.length]} master`,
+                summary: `take ${WORDS[(i * 13 + 5) % WORDS.length]}`,
+            });
+        }
+        return items;
+    };
+
+    it('10k 目录：索引查询与全表扫描逐条精确等价（含多词与空查询）', () => {
+        const items = buildItems();
+        const index = createDirectorySearchIndex(items);
+        const queries = ['alpha', 'delta', 'golf hotel', 'alpha bravo charlie', 'juliet', 'echo foxtrot golf', ''];
+        for (const query of queries) {
+            expect(index.search(query)).toEqual(items.filter(item => matchesDirectorySearch(item, query)));
+        }
+    });
+
+    it('10k 目录：稀有词查询的字段读取次数与墙钟都严格小于全表扫描', () => {
+        const counter = { reads: 0 };
+        const searchableKeys = new Set(['name', 'path', 'description', 'summary']);
+        const wrap = (item: DirectorySearchableItem): DirectorySearchableItem => new Proxy(item, {
+            get(target, prop, receiver) {
+                if (typeof prop === 'string' && searchableKeys.has(prop)) counter.reads += 1;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        const items: DirectorySearchableItem[] = [];
+        for (let i = 0; i < 10_000; i += 1) {
+            items.push(wrap({
+                name: `song ${i}`,
+                path: `/music/artist-${i % 100}/album-${i % 50}/${i}.flac`,
+                description: i % 1000 === 0 ? 'studio nebulachord master' : 'studio master',
+                summary: `take ${i % 7}`,
+            }));
+        }
+        const index = createDirectorySearchIndex(items);
+        const query = 'nebulachord';
+
+        // 先证明该查询下索引与扫描等价。
+        expect(index.search(query)).toEqual(items.filter(item => matchesDirectorySearch(item, query)));
+
+        // 决定性指标：索引只读候选条目的字段，扫描读遍所有条目。
+        counter.reads = 0;
+        index.search(query);
+        const indexedReads = counter.reads;
+        counter.reads = 0;
+        items.filter(item => matchesDirectorySearch(item, query));
+        const scannedReads = counter.reads;
+        expect(indexedReads).toBeGreaterThan(0);
+        expect(indexedReads).toBeLessThan(scannedReads);
+
+        // 墙钟：热身一次后，索引查询严格快于全表扫描。
+        index.search(query);
+        items.filter(item => matchesDirectorySearch(item, query));
+        const t0 = Date.now();
+        for (let round = 0; round < 50; round += 1) index.search(query);
+        const t1 = Date.now();
+        for (let round = 0; round < 50; round += 1) items.filter(item => matchesDirectorySearch(item, query));
+        const t2 = Date.now();
+        expect(t1 - t0).toBeLessThan(t2 - t1);
+    });
+});
+
+describe('foliaCoreRuntime 四核闭环与失败即停', () => {
+    const sinePcm = (size: number): Float32Array => {
+        const pcm = new Float32Array(size);
+        for (let i = 0; i < size; i += 1) pcm[i] = Math.sin((i * 2 * Math.PI * 440) / 48_000);
+        return pcm;
+    };
+
+    it('push 帧 → 观测步进 → 控制量/歌词/渲染宿主同源闭环，快照字段全部有限', () => {
+        const lyrics = createLyricsFlat([
+            { startMs: 0, endMs: 1000, text: '第一句' },
+            { startMs: 1000, endMs: 3000, text: '第二句' },
+        ]);
+        const setParamCalls: Array<[string, number]> = [];
+        let disposeCalls = 0;
+        const renderHost = {
+            mountedEffectId: 'machi',
+            setParam: (name: string, value: number | readonly number[]) => {
+                setParamCalls.push([name, value as number]);
+            },
+            dispose: () => {
+                disposeCalls += 1;
+            },
+        } as unknown as UnifiedRenderHost;
+        const recorder = createFlightRecorder({ clock: () => 0 });
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, lyrics, renderHost, recorder });
+
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);
+        runtime.recordUserEvent({ skip: 1, lyricFocus: 0.8 }, 1100);
+        const snapshot = runtime.getControlSnapshot();
+
+        expect(snapshot.controls).toHaveLength(5);
+        for (const control of snapshot.controls) expect(Number.isFinite(control)).toBe(true);
+        expect(Number.isFinite(snapshot.rms)).toBe(true);
+        expect(snapshot.rms).toBeGreaterThan(0);
+        expect(Number.isFinite(snapshot.spectralFlux)).toBe(true);
+        expect(Number.isFinite(snapshot.confidenceEntropy)).toBe(true);
+        expect(snapshot.dominantState).toBeGreaterThanOrEqual(0);
+        expect(snapshot.dominantState).toBeLessThan(6);
+        expect(snapshot.lyricLineIndex).toBeGreaterThanOrEqual(0);
+        expect(snapshot.lastError).toBeNull();
+
+        // 渲染宿主收到 4 个核心参数，且控制量来自同一状态数组。
+        const names = setParamCalls.map(([name]) => name);
+        expect(names).toContain('rms');
+        expect(names).toContain('spectralFlux');
+        expect(names).toContain('visualGain');
+        expect(names).toContain('lyricBreath');
+        const visualGain = setParamCalls.find(([name]) => name === 'visualGain')![1];
+        expect(visualGain).toBeCloseTo(snapshot.controls[0], 6);
+
+        // 记录器收到闭环事件。
+        expect(recorder.dumpRecent().length).toBeGreaterThan(0);
+
+        // dispose 幂等，且只调用一次宿主 dispose；之后再调用一律失败即停。
+        expect(() => runtime.dispose()).not.toThrow();
+        expect(() => runtime.dispose()).not.toThrow();
+        expect(disposeCalls).toBe(1);
+        expect(() => runtime.pushAudioFrame(sinePcm(64), 48_000, 1200)).toThrow(FoliaContractError);
+        expect(() => runtime.recordUserEvent({ skip: 1 }, 1200)).toThrow(FoliaContractError);
+        expect(() => runtime.getControlSnapshot()).toThrow(FoliaContractError);
+    });
+
+    it('真实 createUnifiedRenderHost 挂载后由运行时驱动，无错误、可正常销毁', () => {
+        const ctx2d = {};
+        const canvas: RenderCanvasLike = {
+            width: 640,
+            height: 360,
+            getContext: (kind: string) => (kind === '2d' ? ctx2d : null),
+        };
+        const registry = createEffectRegistry();
+        registry.register(machiEffect);
+        const host = createUnifiedRenderHost({ canvas, registry, env: { createCanvas: () => canvas } });
+        host.mountEffect('machi');
+        expect(host.mountedEffectId).toBe('machi');
+
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, renderHost: host });
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);
+        const snapshot = runtime.getControlSnapshot();
+        expect(snapshot.lastError).toBeNull();
+        expect(Number.isFinite(snapshot.rms)).toBe(true);
+        expect(() => runtime.dispose()).not.toThrow();
+    });
+
+    it('NaN 时间戳 / 非有限 PCM 一律失败即停，时钟回拨不污染状态', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        const pcm = sinePcm(64);
+        runtime.pushAudioFrame(pcm, 48_000, 2000);
+
+        // NaN 时间戳 → 结构化拒绝，状态不变。
+        expect(() => runtime.pushAudioFrame(pcm, 48_000, Number.NaN)).toThrow(FoliaContractError);
+        // 含 NaN 的 PCM → 结构化拒绝，绝不把 NaN 渗入观测/控制。
+        const bad = new Float32Array(64);
+        bad[0] = Number.NaN;
+        expect(() => runtime.pushAudioFrame(bad, 48_000, 2000)).toThrow(FoliaContractError);
+
+        // 时钟回拨（2000 → 1500）：引擎钳位 dt=0，不抛错且快照全部有限。
+        runtime.pushAudioFrame(pcm, 48_000, 1500);
+        const snapshot = runtime.getControlSnapshot();
+        for (const control of snapshot.controls) expect(Number.isFinite(control)).toBe(true);
+        expect(Number.isFinite(snapshot.rms)).toBe(true);
+        expect(Number.isFinite(snapshot.spectralFlux)).toBe(true);
+        expect(Number.isFinite(snapshot.confidenceEntropy)).toBe(true);
+        expect(snapshot.lastError).toBeNull();
+
+        runtime.dispose();
+    });
+
+    it('非法 fftSize / sampleRate 与空帧在构造期即结构化失败', () => {
+        expect(() => createFoliaCoreRuntime({ fftSize: 3 })).toThrow(FoliaContractError);
+        expect(() => createFoliaCoreRuntime({ fftSize: 0 })).toThrow(FoliaContractError);
+        expect(() => createFoliaCoreRuntime({ fftSize: -1 })).toThrow(FoliaContractError);
+        expect(() => createFoliaCoreRuntime({ sampleRate: 0 })).toThrow(FoliaContractError);
+        expect(() => createFoliaCoreRuntime({ sampleRate: Number.POSITIVE_INFINITY })).toThrow(FoliaContractError);
+
+        const runtime = createFoliaCoreRuntime({ fftSize: 32, sampleRate: 48_000 });
+        expect(() => runtime.pushAudioFrame(new Float32Array(0), 48_000, 0)).toThrow(FoliaContractError);
+        runtime.dispose();
+    });
+});

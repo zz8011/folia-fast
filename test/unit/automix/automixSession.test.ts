@@ -110,6 +110,31 @@ const createHarness = (readings: Partial<Record<AutomixDeckId, FakeAnalyserReadi
     };
 };
 
+/** A fake element that records, removes and fires listeners, so a stale seek race can be staged. */
+const createSeekableFakeElement = (currentTime = 0, readyState = 0) => {
+    const listeners = new Map<string, Set<() => void>>();
+    return {
+        duration: 100,
+        currentTime,
+        playbackRate: 1,
+        paused: false,
+        readyState,
+        pause: vi.fn(),
+        addEventListener: vi.fn((type: string, handler: () => void) => {
+            const set = listeners.get(type) ?? new Set<() => void>();
+            set.add(handler);
+            listeners.set(type, set);
+        }),
+        removeEventListener: vi.fn((type: string, handler: () => void) => {
+            listeners.get(type)?.delete(handler);
+        }),
+        fire: (type: string) => {
+            for (const handler of [...(listeners.get(type) ?? [])]) handler();
+        },
+        listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
+    };
+};
+
 describe('automix session', () => {
     beforeEach(() => {
         vi.useFakeTimers();
@@ -725,6 +750,38 @@ describe('automix session', () => {
 
         expect(harness.arm()).toBeNull();
         expect(harness.advanceTrack).toHaveBeenCalledTimes(1);
+    });
+
+    it('only the latest pending seek survives two back-to-back seeks on a loading deck', () => {
+        const harness = createHarness();
+        const incoming = createSeekableFakeElement(0, 0);
+        harness.elements.B = incoming as unknown as FakeAudioElement;
+
+        // Armed a lead early: the first seek runs at arm, the second at release, both before
+        // loadedmetadata has fired on the still-loading deck. `leadIn` puts the entry past the
+        // 0.05s floor, otherwise seekTo has nothing to wait for and no listener is ever needed.
+        const plan = harness.arm({ time: ARM_AT, to: withIntro({ leadIn: 2 }) });
+        vi.advanceTimersByTime(AUTOMIX_ARM_LEAD_SEC * 1000);
+
+        expect(incoming.addEventListener).toHaveBeenCalledTimes(2);
+        expect(incoming.removeEventListener).toHaveBeenCalledTimes(1);
+        expect(incoming.listenerCount('loadedmetadata')).toBe(1);
+
+        incoming.fire('loadedmetadata');
+        expect(incoming.currentTime).toBe(plan?.inStart);
+    });
+
+    it('a dispose before load revokes the pending seek so the element stays at zero', () => {
+        const harness = createHarness();
+        const incoming = createSeekableFakeElement(0, 0);
+        harness.elements.B = incoming as unknown as FakeAudioElement;
+
+        harness.arm({ time: ARM_AT, to: withIntro({ leadIn: 2 }) });
+        harness.session.dispose();
+
+        expect(incoming.removeEventListener).toHaveBeenCalledTimes(1);
+        incoming.fire('loadedmetadata');
+        expect(incoming.currentTime).toBe(0);
     });
 });
 
