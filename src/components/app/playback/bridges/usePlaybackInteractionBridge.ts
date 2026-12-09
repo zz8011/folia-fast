@@ -318,6 +318,8 @@ export function usePlaybackInteractionBridge({
                     }
 
                     if (currentView !== 'player') return;
+                    // 空播放器（没有当前歌）方向键只是快进一个不存在的歌：不 seek、不上报、不推进离开位置。
+                    if (!currentSong) return;
                     event.preventDefault();
                     if (isNowPlayingStageActive) {
                         return;
@@ -360,6 +362,7 @@ export function usePlaybackInteractionBridge({
                     }
 
                     if (currentView !== 'player') return;
+                    if (!currentSong) return;
                     event.preventDefault();
                     if (isNowPlayingStageActive) {
                         return;

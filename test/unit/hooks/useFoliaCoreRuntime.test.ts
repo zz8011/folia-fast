@@ -399,6 +399,21 @@ describe('useFoliaCoreRuntime', () => {
         expect(userSignals()).toEqual([{ skip: 0, earlyExit: 0 }]);
     });
 
+    it('does not sample a stale clock while the queue is empty, so the next song left early is still an early exit', () => {
+        const app = mount(playing(track('a').key, 200));
+        currentTime.set(150);
+        vi.advanceTimersByTime(64);
+
+        // 队列走空：songKey 归 null，但钟面没有归零（仍停在 150）。夹在这一段的 tick 绝不能把 150 采作离开位置。
+        app.render(playing(null, 0));
+        vi.advanceTimersByTime(64);
+
+        // 下一首一进来就切走，没在它上面跑过 tick：它的离开位置是 0，不是上一首残留的 150。
+        app.render(playing(track('b').key, 180));
+        app.render(playing(track('c').key, 200));
+        expect(userSignals()).toEqual([{ skip: 0, earlyExit: 0 }, { skip: 1, earlyExit: 1 }]);
+    });
+
     it('takes a seek as the new position of the song being left', () => {
         const app = mount(playing(track('a').key, 200));
         currentTime.set(5);
@@ -1083,9 +1098,54 @@ describe('createBlendCancelController', () => {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
+/**
+ * 剥掉 `//` 行注释与块注释，字符串字面量里的注释符原样保留。
+ * 源码契约测试在匹配前用它，确保把接线行整行注释掉时测试必红（注释化的逃逸变异）。
+ */
+const stripComments = (source: string): string => {
+    let out = '';
+    let index = 0;
+    while (index < source.length) {
+        const ch = source[index];
+        if (ch === '"' || ch === "'" || ch === '`') {
+            const quote = ch;
+            out += ch;
+            index += 1;
+            while (index < source.length) {
+                const c = source[index];
+                out += c;
+                index += 1;
+                if (c === '\\') {
+                    if (index < source.length) {
+                        out += source[index];
+                        index += 1;
+                    }
+                    continue;
+                }
+                if (c === quote) break;
+            }
+            continue;
+        }
+        if (ch === '/' && source[index + 1] === '/') {
+            index += 2;
+            while (index < source.length && source[index] !== '\n') index += 1;
+            continue;
+        }
+        if (ch === '/' && source[index + 1] === '*') {
+            index += 2;
+            while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) index += 1;
+            index = Math.min(source.length, index + 2);
+            continue;
+        }
+        out += ch;
+        index += 1;
+    }
+    return out;
+};
+
 /** App.tsx 交给 createBlendCancelController 的那份依赖：从 `blendCancelDeps` 起到建控制器止。 */
 const readBlendCancelDeps = async (): Promise<string> => {
-    const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+    const source = stripComments(await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8'));
     const start = source.indexOf('const blendCancelDeps = {');
     const end = source.indexOf('createBlendCancelController(blendCancelDeps)', start);
     expect(start).toBeGreaterThanOrEqual(0);
@@ -1107,7 +1167,7 @@ const readCall = (source: string, head: string): string => {
 
 describe('what App.tsx hands the controller and the runtime', () => {
     it('keeps the two registered steps in App.tsx, once each, and hands both to the controller', async () => {
-        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        const source = stripComments(await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8'));
         const deps = await readBlendCancelDeps();
         // D310 的登记表记的是 App.tsx 这一对：亮歌与回挪 key 的调用留在原处，各一次，先后由控制器定。
         expect(source.match(/\bshowSong\(/g)).toEqual(['showSong(']);
@@ -1118,7 +1178,7 @@ describe('what App.tsx hands the controller and the runtime', () => {
     });
 
     it('reports every seek to the runtime and keeps the mid-blend controls on the refs that held them', async () => {
-        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        const source = stripComments(await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8'));
         expect(await readBlendCancelDeps()).toMatch(/onSeek:\s*foliaCoreRuntime\.recordSeek,/);
         expect(source).toContain('seekDuringTransitionRef.current = blendCancelController.seekDuringTransition;');
         expect(source).toContain('pauseDuringTransitionRef.current = blendCancelController.pauseDuringTransition;');
@@ -1129,7 +1189,7 @@ describe('what App.tsx hands the controller and the runtime', () => {
     });
 
     it('hands the blend-cancel controller the deps of every render: setDeps is the statement right after the controller is built', async () => {
-        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        const source = stripComments(await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8'));
         const built = 'const [blendCancelController] = useState(() => createBlendCancelController(blendCancelDeps));';
         const at = source.indexOf(built);
         expect(at).toBeGreaterThanOrEqual(0);
@@ -1139,7 +1199,7 @@ describe('what App.tsx hands the controller and the runtime', () => {
     });
 
     it('feeds the runtime the live song key, length and volume, and builds it before either playback bridge', async () => {
-        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        const source = stripComments(await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8'));
         // 歌键带来源（跨源的同 id 是两首歌）；时长与音量是 store 里和静音之后的实时值，不是过渡期间按住的画面。
         expect(readCall(source, 'useFoliaCoreRuntime({')).toBe(`useFoliaCoreRuntime({
         analyserRef,
