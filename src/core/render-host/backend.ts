@@ -175,8 +175,7 @@ export interface WebGpuBackendOptions { readonly device?: GpuDeviceLike | null; 
 const WEBGPU_SWAPCHAIN_FORMAT = 'bgra8unorm';
 export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderBackend {
     const counters = createCounters();
-    let device: GpuDeviceLike | null = options.device ?? null, canvas: RenderCanvasLike | null = null;
-    let effect: EffectDescriptor | null = null, context: GpuCanvasContextLike | null = null;
+    let device: GpuDeviceLike | null = options.device ?? null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null, context: GpuCanvasContextLike | null = null;
     let buffer: GpuBufferLike | null = null, bindGroup: object | null = null, bindGroupLayout: object | null = null;
     let pipelineLayout: object | null = null, shaderModule: object | null = null, pipeline: object | null = null;
     let unpinLoss: (() => void) | null = null, slabBytes = 16, lost = false, disposed = false;
@@ -231,6 +230,7 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
             const encoder = device.createCommandEncoder?.();
             if (!encoder?.beginRenderPass || !encoder.finish) return;
             const view = context?.getCurrentTexture?.()?.createView() ?? null;
+            if (view === null) return;
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
             if (!pass) return;
             pass.setPipeline?.(pipeline);
@@ -245,7 +245,7 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
             if (disposed || !lost) return;
             const nextDevice = options.requestDevice?.();
             if (!nextDevice) fail('backend.webgpuLost', 'device', device, 'GPUDevice 已永久失活且无法重建', '提供 options.requestDevice 重新申请设备，或降级到 WebGL2');
-            lost = false; unpinLoss?.(); device = nextDevice;
+            lost = false; unpinLoss?.(); device = nextDevice; context = (canvas?.getContext('webgpu') as GpuCanvasContextLike | null) ?? context;
             context?.configure?.({ device, format: WEBGPU_SWAPCHAIN_FORMAT }); watchLoss(); build();
         },
         dispose() {

@@ -1,7 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { MotionValue } from 'framer-motion';
-import * as twgl from 'twgl.js';
-import { Theme } from '../../../../types';
+import type { Theme } from '../../../../types';
 import { parseColorChannels } from '../../../../utils/colorMix';
 import { useBlendedColors } from '../useBlendedColors';
 
@@ -10,13 +9,13 @@ import { useBlendedColors } from '../useBlendedColors';
 // Refactored to use GL_POINTS for massive performance gains, resolving blur CPU usage issues.
 
 interface SoraBackgroundProps {
-  theme: Theme;
-  isDaylight: boolean;
-  paused?: boolean;
-  /** How long new theme colours take to blend in (useBlendedColors); 0 or left out, at once. */
-  blendMs?: number;
-  /** Where given, the blend plays along this instead (useBlendedColors). */
-  blendProgress?: MotionValue<number>;
+    theme: Theme;
+    isDaylight: boolean;
+    paused?: boolean;
+    /** How long new theme colours take to blend in (useBlendedColors); 0 or left out, at once. */
+    blendMs?: number;
+    /** Where given, the blend plays along this instead (useBlendedColors). */
+    blendProgress?: MotionValue<number>;
 }
 
 const PARTICLE_COUNT = 150;
@@ -92,145 +91,198 @@ void main() {
 }
 `;
 
-const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paused = false, blendMs = 0, blendProgress }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const animationRef = useRef<number | null>(null);
-  const timeRef = useRef<number>(0);
-  const invalidateRef = useRef<(() => void) | null>(null);
-  // A new song's colours blend in where the host plays transitions: a second copy of the canvas for the
-  // soft focus would compile its program again on every song change.
-  const [primaryColor, accentColor] = useBlendedColors([theme.primaryColor, theme.accentColor], blendMs, blendProgress);
+type SoraGl = WebGLRenderingContext;
 
-  const primaryColorChannels = parseColorChannels(primaryColor) || 
-    (isDaylight ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 });
-  const particleColor = [
-    primaryColorChannels.r / 255,
-    primaryColorChannels.g / 255,
-    primaryColorChannels.b / 255,
-  ];
-  
-  const accentColorChannels = parseColorChannels(accentColor) || primaryColorChannels;
-  const particleAccentColor = [
-    accentColorChannels.r / 255,
-    accentColorChannels.g / 255,
-    accentColorChannels.b / 255,
-  ];
+const CONTEXT_OPTIONS = { alpha: false, depth: false, antialias: false };
 
-  const bgColor = isDaylight ? [1.0, 1.0, 1.0] : [0.0, 0.0, 0.0];
-
-  const pausedRef = useRef(paused);
-  const particleColorRef = useRef(particleColor);
-  const particleAccentColorRef = useRef(particleAccentColor);
-  const bgColorRef = useRef(bgColor);
-
-  pausedRef.current = paused;
-  particleColorRef.current = particleColor;
-  particleAccentColorRef.current = particleAccentColor;
-  bgColorRef.current = bgColor;
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const gl = twgl.getContext(canvas, { alpha: false, depth: false, antialias: false });
-    if (!gl) return;
-
-    const programInfo = twgl.createProgramInfo(gl, [VERTEX_SHADER, FRAGMENT_SHADER], (err) => {
-      console.error("SoraBackground twgl program error:", err);
-    });
-    if (!programInfo) return;
-    
-    // Create an array of particle indices
-    const indices = new Float32Array(PARTICLE_COUNT);
-    for (let i = 0; i < PARTICLE_COUNT; i++) {
-      indices[i] = i;
+function compileShader(gl: SoraGl, type: number, source: string): WebGLShader | null {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (gl.getShaderParameter(shader, gl.COMPILE_STATUS) === false) {
+        console.error('[SoraBackground] shader compile error:', gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);
+        return null;
     }
-    
-    const arrays = {
-      a_index: { numComponents: 1, data: indices }
-    };
-    const bufferInfo = twgl.createBufferInfoFromArrays(gl, arrays);
+    return shader;
+}
 
-    let lastTimestamp: number | null = null;
+function linkProgram(gl: SoraGl, vs: WebGLShader, fs: WebGLShader): WebGLProgram | null {
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (gl.getProgramParameter(program, gl.LINK_STATUS) === false) {
+        console.error('[SoraBackground] program link error:', gl.getProgramInfoLog(program));
+        gl.deleteProgram(program);
+        return null;
+    }
+    return program;
+}
 
-    // While paused, render only when inputs or dimensions change.
-    const invalidate = () => {
-      if (animationRef.current === null) {
-        animationRef.current = requestAnimationFrame(render);
-      }
-    };
+const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paused = false, blendMs = 0, blendProgress }) => {
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const animationRef = useRef<number | null>(null);
+    const timeRef = useRef<number>(0);
+    const invalidateRef = useRef<(() => void) | null>(null);
+    // A new song's colours blend in where the host plays transitions: a second copy of the canvas for the
+    // soft focus would compile its program again on every song change.
+    const [primaryColor, accentColor] = useBlendedColors([theme.primaryColor, theme.accentColor], blendMs, blendProgress);
 
-    const render = (now: number) => {
-      animationRef.current = null;
-      if (!pausedRef.current && lastTimestamp !== null) {
-        const delta = (now - lastTimestamp) / 1000;
-        timeRef.current += delta;
-      }
-      lastTimestamp = pausedRef.current ? null : now;
+    const primaryColorChannels = parseColorChannels(primaryColor) ||
+        (isDaylight ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 });
+    const particleColor = [
+        primaryColorChannels.r / 255,
+        primaryColorChannels.g / 255,
+        primaryColorChannels.b / 255,
+    ];
 
-      twgl.resizeCanvasToDisplaySize(canvas);
-      gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    const accentColorChannels = parseColorChannels(accentColor) || primaryColorChannels;
+    const particleAccentColor = [
+        accentColorChannels.r / 255,
+        accentColorChannels.g / 255,
+        accentColorChannels.b / 255,
+    ];
 
-      // Clear background
-      const currentBgColor = bgColorRef.current;
-      gl.clearColor(currentBgColor[0], currentBgColor[1], currentBgColor[2], 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+    const bgColor = isDaylight ? [1.0, 1.0, 1.0] : [0.0, 0.0, 0.0];
 
-      // Enable additive blending
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const pausedRef = useRef(paused);
+    const particleColorRef = useRef(particleColor);
+    const particleAccentColorRef = useRef(particleAccentColor);
+    const bgColorRef = useRef(bgColor);
 
-      const uniforms = {
-        u_resolution: [gl.canvas.width, gl.canvas.height],
-        u_time: timeRef.current,
-        u_particle_color: particleColorRef.current,
-        u_particle_accent_color: particleAccentColorRef.current,
-      };
+    pausedRef.current = paused;
+    particleColorRef.current = particleColor;
+    particleAccentColorRef.current = particleAccentColor;
+    bgColorRef.current = bgColor;
 
-      gl.useProgram(programInfo.program);
-      twgl.setBuffersAndAttributes(gl, programInfo, bufferInfo);
-      twgl.setUniforms(programInfo, uniforms);
-      
-      twgl.drawBufferInfo(gl, bufferInfo, gl.POINTS);
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
 
-      if (!pausedRef.current) invalidate();
-    };
+        const gl = (canvas.getContext('webgl2', CONTEXT_OPTIONS) ?? canvas.getContext('webgl', CONTEXT_OPTIONS)) as SoraGl | null;
+        if (!gl) return;
 
-    const resizeObserver = new ResizeObserver(invalidate);
-    resizeObserver.observe(canvas);
-    invalidateRef.current = invalidate;
-    invalidate();
+        const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
+        const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+        if (!vs || !fs) {
+            if (vs) gl.deleteShader(vs);
+            if (fs) gl.deleteShader(fs);
+            return;
+        }
 
-    return () => {
-      invalidateRef.current = null;
-      resizeObserver.disconnect();
-      if (animationRef.current !== null) {
-        cancelAnimationFrame(animationRef.current);
-        animationRef.current = null;
-      }
-      gl.deleteProgram(programInfo.program);
-      if (bufferInfo.attribs && bufferInfo.attribs.a_index && bufferInfo.attribs.a_index.buffer) {
-          gl.deleteBuffer(bufferInfo.attribs.a_index.buffer);
-      }
-    };
-  }, []);
+        const program = linkProgram(gl, vs, fs);
+        if (!program) {
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
+            return;
+        }
 
-  useEffect(() => {
-    invalidateRef.current?.();
-  }, [paused, isDaylight, primaryColor, accentColor]);
+        const buffer = gl.createBuffer();
 
-  return (
-    <canvas
-      ref={canvasRef}
-      className="absolute inset-0 w-full h-full block pointer-events-none"
-      style={{
-        width: '100%',
-        height: '100%',
-        willChange: 'transform',
-        transform: 'translateZ(0)',
-      }}
-    />
-  );
+        // Create an array of particle indices
+        const indices = new Float32Array(PARTICLE_COUNT);
+        for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+            indices[i] = i;
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        const aIndex = gl.getAttribLocation(program, 'a_index');
+        gl.enableVertexAttribArray(aIndex);
+        gl.vertexAttribPointer(aIndex, 1, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+        const uniforms = {
+            u_resolution: gl.getUniformLocation(program, 'u_resolution'),
+            u_time: gl.getUniformLocation(program, 'u_time'),
+            u_particle_color: gl.getUniformLocation(program, 'u_particle_color'),
+            u_particle_accent_color: gl.getUniformLocation(program, 'u_particle_accent_color'),
+        };
+
+        let lastTimestamp: number | null = null;
+
+        // While paused, render only when inputs or dimensions change.
+        const invalidate = () => {
+            if (animationRef.current === null) {
+                animationRef.current = requestAnimationFrame(render);
+            }
+        };
+
+        const render = (now: number) => {
+            animationRef.current = null;
+            if (!pausedRef.current && lastTimestamp !== null) {
+                const delta = (now - lastTimestamp) / 1000;
+                timeRef.current += delta;
+            }
+            lastTimestamp = pausedRef.current ? null : now;
+
+            const dpr = window.devicePixelRatio || 1;
+            const width = Math.round(canvas.clientWidth * dpr);
+            const height = Math.round(canvas.clientHeight * dpr);
+            if (canvas.width !== width || canvas.height !== height) {
+                canvas.width = width;
+                canvas.height = height;
+            }
+            gl.viewport(0, 0, canvas.width, canvas.height);
+
+            // Clear background
+            const currentBgColor = bgColorRef.current;
+            gl.clearColor(currentBgColor[0], currentBgColor[1], currentBgColor[2], 1.0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+
+            // Enable additive blending
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+            gl.useProgram(program);
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+            gl.uniform2f(uniforms.u_resolution, canvas.width, canvas.height);
+            gl.uniform1f(uniforms.u_time, timeRef.current);
+            gl.uniform3fv(uniforms.u_particle_color, particleColorRef.current);
+            gl.uniform3fv(uniforms.u_particle_accent_color, particleAccentColorRef.current);
+
+            gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
+
+            if (!pausedRef.current) invalidate();
+        };
+
+        const resizeObserver = new ResizeObserver(invalidate);
+        resizeObserver.observe(canvas);
+        invalidateRef.current = invalidate;
+        invalidate();
+
+        return () => {
+            invalidateRef.current = null;
+            resizeObserver.disconnect();
+            if (animationRef.current !== null) {
+                cancelAnimationFrame(animationRef.current);
+                animationRef.current = null;
+            }
+            gl.deleteProgram(program);
+            gl.deleteBuffer(buffer);
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
+        };
+    }, []);
+
+    useEffect(() => {
+        invalidateRef.current?.();
+    }, [paused, isDaylight, primaryColor, accentColor]);
+
+    return (
+        <canvas
+            ref={canvasRef}
+            className="absolute inset-0 w-full h-full block pointer-events-none"
+            style={{
+                width: '100%',
+                height: '100%',
+                willChange: 'transform',
+                transform: 'translateZ(0)',
+            }}
+        />
+    );
 };
 
 export default SoraBackground;

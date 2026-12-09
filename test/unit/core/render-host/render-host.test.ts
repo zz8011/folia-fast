@@ -911,6 +911,61 @@ describe('后端适配器独立契约', () => {
         expect(backend.getResourceStats().created).toBe(backend.getResourceStats().released);
     });
 
+    it('WebGPU render 在 getCurrentTexture 拿不到 view 时空转且不触碰 beginRenderPass', () => {
+        const device = createMockDevice();
+        const canvas: MockCanvas = {
+            width: 640,
+            height: 360,
+            getContext(name: string) {
+                if (name !== 'webgpu') return null;
+                return { configured: [] as Any[], configure() {}, getCurrentTexture: () => null };
+            },
+            addEventListener() {},
+            removeEventListener() {},
+            dispatch() {},
+            listenerCount: () => 0,
+        };
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device });
+        backend.init(canvas, machiEffect, slab);
+        backend.render(slab, 0, 1 / 60);
+        expect(device.calls.writeBuffer).toHaveLength(1);
+        expect(device.calls.beginRenderPass).toBeUndefined();
+        backend.dispose();
+        expect(backend.getResourceStats().created).toBe(backend.getResourceStats().released);
+    });
+
+    it('WebGPU handleContextRestored 重新 getContext 并配置全新上下文', () => {
+        const oldDevice = createMockDevice();
+        const newDevice = createMockDevice();
+        const firstContext = createMockGpuContext();
+        const freshContext = createMockGpuContext();
+        let webgpuCalls = 0;
+        const canvas: MockCanvas = {
+            width: 640,
+            height: 360,
+            getContext(name: string) {
+                if (name !== 'webgpu') return null;
+                webgpuCalls += 1;
+                return webgpuCalls === 1 ? firstContext : freshContext;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+            dispatch() {},
+            listenerCount: () => 0,
+        };
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device: oldDevice, requestDevice: () => newDevice });
+        backend.init(canvas, machiEffect, slab);
+        backend.handleContextLost();
+        backend.handleContextRestored();
+        expect(webgpuCalls).toBe(2);
+        expect(freshContext.configured.at(-1)?.device).toBe(newDevice);
+        backend.render(slab, 0, 1 / 60);
+        backend.dispose();
+        expect(backend.getResourceStats().created).toBe(backend.getResourceStats().released);
+    });
+
     it('WebGPU 真管线：shader module、uniform binding、render pass 与 buffer.destroy', () => {
         const device = createMockDevice();
         const canvas = createMockCanvas('webgpu');

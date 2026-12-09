@@ -5,7 +5,7 @@
  * Provides search and download/decryption capabilities for Kugou lyrics.
  */
 
-import md5 from 'blueimp-md5';
+import { md5Hex } from '../../src/core/kernel/md5';
 import { SongResult } from '../../src/types';
 import { parseLyricsByFormat } from '../../src/utils/lyrics/parserCore';
 import { detectNonTtmlTimedLyricFormat } from '../../src/utils/lyrics/formatDetection';
@@ -75,7 +75,7 @@ function signParams(params: Record<string, any>): string {
     str += `${key}=${params[key]}`;
   }
   str += 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
-  return md5(str);
+  return md5Hex(str);
 }
 
 /**
@@ -84,7 +84,7 @@ function signParams(params: Record<string, any>): string {
 async function requestKugou(url: string, params: Record<string, any>, module: string, headers: Record<string, string> = {}): Promise<any> {
   const clientTimeMs = Date.now();
   const clientTimeSec = Math.floor(clientTimeMs / 1000);
-  const mid = md5(String(clientTimeMs));
+  const mid = md5Hex(String(clientTimeMs));
 
   const finalParams: Record<string, any> = {
     ...params,

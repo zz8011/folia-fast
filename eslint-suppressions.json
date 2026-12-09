@@ -4320,23 +4320,6 @@
       "count": 1
     }
   },
-  "src/components/visualizer/backgrounds/sora/SoraBackground.tsx": {
-    "@stylistic/indent": {
-      "count": 120
-    },
-    "@stylistic/quotes": {
-      "count": 1
-    },
-    "@typescript-eslint/consistent-type-imports": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 4
-    },
-    "dedicatus/log-module-prefix": {
-      "count": 1
-    }
-  },
   "src/components/visualizer/backgrounds/sora/tuning.ts": {
     "@typescript-eslint/no-empty-object-type": {
       "count": 1
