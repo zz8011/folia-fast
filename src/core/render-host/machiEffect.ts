@@ -21,11 +21,11 @@ fn hsl(h: f32, s: f32, l: f32) -> vec3f { let k = vec3f(0.0, 8.0, 4.0); let a = 
   let glow = max(0.0, 1.0 - d) * u.glowIntensity * (0.4 + u.rms);
   return vec4f(hsl(u.hueShift + u.spectralFlux * 120.0, 0.8, 0.35 + u.lyricBreath * 0.3) * (ring + glow), 1.0); }`;
 const VERT = `#version 300 es
-layout(location = 0) in vec2 aPos; out vec2 vUv;
-void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+out vec2 vUv;
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); vUv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
 const FRAG = `#version 300 es
 precision highp float;
-uniform MachiUniforms { float rms; float spectralFlux; float beatPhase; float visualGain; float lyricBreath; float hueShift; float ringCount; float glowIntensity; } u;
+layout(std140) uniform MachiUniforms { float rms; float spectralFlux; float beatPhase; float visualGain; float lyricBreath; float hueShift; float ringCount; float glowIntensity; } u;
 in vec2 vUv; out vec4 outColor;
 vec3 hsl(float h, float s, float l) { vec3 k = vec3(0.0, 8.0, 4.0); float a = s * min(l, 1.0 - l);
   return l - a * clamp(abs(mod(h / 30.0 + k, 12.0) - 6.0) - 3.0, -1.0, 1.0); }
@@ -33,28 +33,30 @@ void main() { float d = length(vUv - vec2(0.5)) * 2.0; float wave = 0.5 + 0.5 * 
   float ring = smoothstep(0.92, 0.98, wave) * (1.0 - d) * u.visualGain;
   float glow = max(0.0, 1.0 - d) * u.glowIntensity * (0.4 + u.rms);
   outColor = vec4(hsl(u.hueShift + u.spectralFlux * 120.0, 0.8, 0.35 + u.lyricBreath * 0.3) * (ring + glow), 1.0); }`;
-function drawMachi(ctx: any, slab: Float32Array, width: number, height: number, timeSec: number): void {
+type MachiCanvas2d = Pick<CanvasRenderingContext2D, 'save' | 'restore' | 'clearRect' | 'beginPath' | 'arc' | 'stroke' | 'fill' | 'createRadialGradient' | 'globalCompositeOperation' | 'strokeStyle' | 'lineWidth' | 'fillStyle'>;
+function drawMachi(ctx: unknown, slab: Float32Array, width: number, height: number, timeSec: number): void {
+    const c = ctx as MachiCanvas2d;
     const rms = slab[0], flux = slab[1], beat = slab[2], gain = slab[3], breath = slab[4], hue = slab[5], ringCount = slab[6], glow = slab[7];
     const cx = width / 2, cy = height / 2, base = Math.min(width, height) * 0.18, count = Math.max(1, Math.floor(ringCount));
-    ctx.save();
-    ctx.clearRect(0, 0, width, height);
-    ctx.globalCompositeOperation = 'lighter';
+    c.save();
+    c.clearRect(0, 0, width, height);
+    c.globalCompositeOperation = 'lighter';
     for (let i = 0; i < count; i += 1) {
         const phase = (timeSec * 0.35 + i / count) % 1;
-        ctx.beginPath();
-        ctx.arc(cx, cy, base * (1 + phase * 2.4) * (1 + rms * 0.35 * gain), 0, Math.PI * 2);
-        ctx.strokeStyle = `hsla(${(hue + i * 24 + flux * 90) % 360} 80% ${55 + breath * 20}% / ${Math.max(0, 1 - phase) * (0.18 + beat * 0.35)})`;
-        ctx.lineWidth = 1 + beat * 2 + glow * 2;
-        ctx.stroke();
+        c.beginPath();
+        c.arc(cx, cy, base * (1 + phase * 2.4) * (1 + rms * 0.35 * gain), 0, Math.PI * 2);
+        c.strokeStyle = `hsla(${(hue + i * 24 + flux * 90) % 360} 80% ${55 + breath * 20}% / ${Math.max(0, 1 - phase) * (0.18 + beat * 0.35)})`;
+        c.lineWidth = 1 + beat * 2 + glow * 2;
+        c.stroke();
     }
-    const glowRadius = base * (0.6 + rms * 0.9 + glow * 0.4), grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowRadius);
+    const glowRadius = base * (0.6 + rms * 0.9 + glow * 0.4), grad = c.createRadialGradient(cx, cy, 0, cx, cy, glowRadius);
     grad.addColorStop(0, `hsla(${(hue + flux * 60) % 360} 90% 65% / ${0.16 + beat * 0.3})`);
     grad.addColorStop(1, 'hsla(0 0% 0% / 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, glowRadius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    c.fillStyle = grad;
+    c.beginPath();
+    c.arc(cx, cy, glowRadius, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
 }
 export const machiEffect: EffectDescriptor = {
     id: 'machi', version: 1, requiredBackend: 'canvas2d',

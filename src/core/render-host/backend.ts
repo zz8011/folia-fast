@@ -105,11 +105,15 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
         gl.attachShader(handles.program, fs);
         gl.linkProgram(handles.program);
         if (gl.getProgramParameter?.(handles.program, gl.LINK_STATUS) === false) fail('backend.link', 'program', effect.id, '着色器程序必须链接成功', '检查 varying / uniform 声明');
+        const blockCount = gl.getProgramParameter?.(handles.program, gl.ACTIVE_UNIFORM_BLOCKS);
+        if (typeof blockCount === 'number' && blockCount > 0) gl.uniformBlockBinding?.(handles.program, 0, 0);
+        else { const blockIndex = gl.getUniformBlockIndex?.(handles.program, 'MachiUniforms'); if (typeof blockIndex === 'number' && blockIndex !== gl.INVALID_INDEX) gl.uniformBlockBinding?.(handles.program, blockIndex, 0); }
         counters.release(vs, destroy('deleteShader'));
         counters.release(fs, destroy('deleteShader'));
         handles.ubo = counters.track(gl.createBuffer());
         gl.bindBuffer(gl.UNIFORM_BUFFER, handles.ubo);
         gl.bufferData(gl.UNIFORM_BUFFER, Math.max(slabBytes, 16), gl.DYNAMIC_DRAW);
+        gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, handles.ubo);
         handles.vao = counters.track(gl.createVertexArray());
         gl.bindVertexArray(handles.vao);
     };
@@ -133,7 +137,8 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
             if (lost || !gl || !handles.ubo || !handles.program) return;
             gl.useProgram?.(handles.program);
             gl.bindBuffer?.(gl.UNIFORM_BUFFER, handles.ubo);
-            gl.bufferData?.(gl.UNIFORM_BUFFER, slab.view(), gl.DYNAMIC_DRAW);
+            gl.bufferSubData?.(gl.UNIFORM_BUFFER, 0, slab.view());
+            gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, handles.ubo);
             gl.bindVertexArray?.(handles.vao);
             gl.drawArrays?.(gl.TRIANGLES, 0, 3);
         },
@@ -303,20 +308,26 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
         return effect;
     };
     const activate = (id: string): void => {
-        const next = options.registry.resolve(id, caps);
-        const nextSlab = compileUniformLayout(next.uniforms);
+        const next = options.registry.resolve(id, caps), nextSlab = compileUniformLayout(next.uniforms);
         retire();
-        backend = createBackend(caps.selectedBackend, env);
+        const nextBackend = createBackend(caps.selectedBackend, env);
+        backend = nextBackend;
         effect = next; slab = nextSlab;
-        backend.init(canvas, next, nextSlab);
-        backend.resize(canvas.width || 1, canvas.height || 1, 1);
-        const hasRaf = options.clockOptions?.raf !== undefined || typeof globalThis.requestAnimationFrame === 'function';
-        if (hasRaf && !clock.active) {
-            clock.start((dtSec) => {
-                if (disposed || !backend || !slab) return;
-                timeSec += dtSec;
-                backend.render(slab, timeSec, dtSec);
-            });
+        try {
+            backend.init(canvas, next, nextSlab);
+            backend.resize(canvas.width || 1, canvas.height || 1, 1);
+            const hasRaf = options.clockOptions?.raf !== undefined || typeof globalThis.requestAnimationFrame === 'function';
+            if (hasRaf && !clock.active) {
+                clock.start((dtSec) => {
+                    if (disposed || !backend || !slab) return;
+                    timeSec += dtSec;
+                    backend.render(slab, timeSec, dtSec);
+                });
+            }
+        } catch (error) {
+            clock.stop(); nextBackend.dispose();
+            effect = null; slab = null; backend = null;
+            throw error;
         }
     };
     return {

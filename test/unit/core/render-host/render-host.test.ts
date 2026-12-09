@@ -22,11 +22,14 @@ import {
     type RenderCanvasLike,
 } from '../../../../src/core/render-host/index.ts';
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
 
 function createMockGl(): Any {
     let seq = 0;
+    const calls: Record<string, unknown[][]> = {};
+    const record = (name: string) => (...args: unknown[]): void => {
+        (calls[name] ??= []).push(args);
+    };
     return {
         VERTEX_SHADER: 1,
         FRAGMENT_SHADER: 2,
@@ -35,6 +38,8 @@ function createMockGl(): Any {
         UNIFORM_BUFFER: 5,
         DYNAMIC_DRAW: 6,
         TRIANGLES: 4,
+        ACTIVE_UNIFORM_BLOCKS: 7,
+        INVALID_INDEX: 0xffffffff,
         createShader: () => ({ id: ++seq, deleteCalls: 0 }),
         shaderSource() {},
         compileShader() {},
@@ -45,7 +50,9 @@ function createMockGl(): Any {
         createProgram: () => ({ id: ++seq, deleteCalls: 0 }),
         attachShader() {},
         linkProgram() {},
-        getProgramParameter: () => true,
+        getProgramParameter: (_program: Any, parameter: number) => (parameter === 7 ? 1 : true),
+        getUniformBlockIndex: () => 0,
+        uniformBlockBinding: record('uniformBlockBinding'),
         useProgram() {},
         deleteProgram: (program: Any) => {
             program.deleteCalls += 1;
@@ -53,6 +60,8 @@ function createMockGl(): Any {
         createBuffer: () => ({ id: ++seq, deleteCalls: 0 }),
         bindBuffer() {},
         bufferData() {},
+        bufferSubData: record('bufferSubData'),
+        bindBufferBase: record('bindBufferBase'),
         deleteBuffer: (buffer: Any) => {
             buffer.deleteCalls += 1;
         },
@@ -64,6 +73,7 @@ function createMockGl(): Any {
         viewport() {},
         drawArrays() {},
         getParameter: (parameter: number) => (parameter === 0x0d33 ? 8192 : 0),
+        calls,
     };
 }
 
@@ -91,7 +101,7 @@ function createMock2d(): Any {
     };
 }
 
-type MockCanvas = RenderCanvasLike & { dispatch(type: string, event?: unknown): void };
+type MockCanvas = RenderCanvasLike & { dispatch(type: string, event?: unknown): void; listenerCount(type?: string): number };
 
 function createMockCanvas(kind: 'webgpu' | 'webgl2' | 'canvas2d' | 'none'): MockCanvas {
     const listeners = new Map<string, Set<(event: unknown) => void>>();
@@ -115,6 +125,12 @@ function createMockCanvas(kind: 'webgpu' | 'webgl2' | 'canvas2d' | 'none'): Mock
         },
         dispatch(type, event = { preventDefault() {} }) {
             for (const listener of [...(listeners.get(type) ?? [])]) listener(event);
+        },
+        listenerCount(type) {
+            if (type !== undefined) return listeners.get(type)?.size ?? 0;
+            let total = 0;
+            for (const bucket of listeners.values()) total += bucket.size;
+            return total;
         },
     };
 }
@@ -452,6 +468,49 @@ describe('统一渲染宿主：Context Lost / Restore 与 Fail-Fast', () => {
     });
 });
 
+describe('浏览器默认 rAF 回退与挂载原子回滚', () => {
+    it('不注入 clockOptions.raf 时回退到 globalThis.requestAnimationFrame 并启动', () => {
+        const fake = createFakeRaf();
+        const originalRaf = globalThis.requestAnimationFrame;
+        const originalCaf = globalThis.cancelAnimationFrame;
+        globalThis.requestAnimationFrame = fake.raf as unknown as typeof globalThis.requestAnimationFrame;
+        globalThis.cancelAnimationFrame = fake.caf as unknown as typeof globalThis.cancelAnimationFrame;
+        try {
+            const canvas = createMockCanvas('canvas2d');
+            const registry = registryWithMachi();
+            const host = createUnifiedRenderHost({ canvas, registry, env: { createCanvas: () => canvas } });
+            expect(host.mountedEffectId).toBeNull();
+            host.mountEffect('machi');
+            expect(host.mountedEffectId).toBe('machi');
+            expect(host.getTelemetry().active).toBe(true);
+            expect(fake.activeCount).toBe(1);
+            host.dispose();
+            expect(fake.activeCount).toBe(0);
+        } finally {
+            if (originalRaf === undefined) delete (globalThis as Any).requestAnimationFrame;
+            else globalThis.requestAnimationFrame = originalRaf;
+            if (originalCaf === undefined) delete (globalThis as Any).cancelAnimationFrame;
+            else globalThis.cancelAnimationFrame = originalCaf;
+        }
+    });
+
+    it('mountEffect 中途失败原子回滚：无半挂载状态、无泄漏监听器', () => {
+        const canvas = createMockCanvas('webgl2');
+        const registry = registryWithMachi();
+        const host = createUnifiedRenderHost({
+            canvas,
+            registry,
+            env: { createCanvas: () => canvas },
+            clockOptions: { raf: () => { throw new Error('raf exploded'); }, caf: () => undefined },
+        });
+        expect(() => host.mountEffect('machi')).toThrow('raf exploded');
+        expect(host.mountedEffectId).toBeNull();
+        expect(canvas.listenerCount()).toBe(0);
+        expect(host.getResourceStats().live).toBe(0);
+        expect(() => host.dispose()).not.toThrow();
+    });
+});
+
 describe('Tracer Bullet 与量级守卫', () => {
     it('Machi 10,000 帧无头压测并打印真实耗时', () => {
         const canvas = createMockCanvas('canvas2d');
@@ -529,5 +588,33 @@ describe('后端适配器独立契约', () => {
         backend.dispose();
         const stats = backend.getResourceStats();
         expect(stats.created).toBe(stats.released);
+    });
+
+    it('WebGL2 真实绑定 Uniform Block 并用 bufferSubData 原地更新', () => {
+        const gl = createMockGl();
+        const canvas: MockCanvas = {
+            width: 640,
+            height: 360,
+            getContext: (name: string) => (name === 'webgl2' ? gl : null),
+            addEventListener() {},
+            removeEventListener() {},
+            dispatch() {},
+            listenerCount: () => 0,
+        };
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGl2Backend();
+        backend.init(canvas, machiEffect, slab);
+        backend.resize(800, 450, 2);
+        backend.render(slab, 0, 1 / 60);
+        backend.dispose();
+
+        expect(gl.calls.uniformBlockBinding).toEqual([[expect.anything(), 0, 0]]);
+        expect(gl.calls.bindBufferBase).toHaveLength(2);
+        expect(gl.calls.bindBufferBase[0]).toEqual([gl.UNIFORM_BUFFER, 0, expect.anything()]);
+        expect(gl.calls.bindBufferBase[1]).toEqual([gl.UNIFORM_BUFFER, 0, expect.anything()]);
+        expect(gl.calls.bufferSubData).toHaveLength(1);
+        expect(gl.calls.bufferSubData[0][0]).toBe(gl.UNIFORM_BUFFER);
+        expect(gl.calls.bufferSubData[0][1]).toBe(0);
+        expect(gl.calls.bufferSubData[0][2]).toBeInstanceOf(Float32Array);
     });
 });
