@@ -9,6 +9,7 @@ export const MOD_INTEGRATION_POINTS = [
     'src/bootstrap.tsx',
     'src/components/ProgressBar.tsx',
     'src/components/UnifiedPanel.tsx',
+    'src/components/app/AppScene.tsx',
     'src/components/app/Home.tsx', // README 没写（待补）
     'src/components/app/home/FoliumHomePage.tsx',
     'src/components/app/home/foliumHomePageDismissal.ts', // README 没写（待补）

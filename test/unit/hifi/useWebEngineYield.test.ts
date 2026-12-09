@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readSource } from '../helpers/sourceText';
 
 // test/unit/hifi/useWebEngineYield.test.ts
 // 路线切到 HiFi 的那一下 Web 引擎让位（finding #28）：在 setState 里同步停掉过渡、暂停并卸空两个 deck、挂起 AudioContext；
@@ -209,11 +210,18 @@ describe('useWebEngineYield', () => {
 
 describe('the decks in App', () => {
     const app = fs.readFileSync(path.resolve(__dirname, '../../../src/App.tsx'), 'utf8');
-    const deckStart = app.indexOf('const renderAudioDeck = ');
-    const deck = app.slice(deckStart, app.indexOf('\n    );\n', deckStart));
+    // The deck body lives in src/components/app/playback/AudioDecks.tsx and App mounts it through AudioDecks,
+    // so the body is read there; App.tsx is read for what App hands the yield and the decks.
+    const decks = fs.readFileSync(path.resolve(__dirname, '../../../src/components/app/playback/AudioDecks.tsx'), 'utf8');
+    const deckStart = decks.indexOf('const renderAudioDeck = ');
+    // Top level in its own file now, so the body closes at the left margin.
+    const deckEnd = decks.indexOf('\n);\n', deckStart);
+    const deck = decks.slice(deckStart, deckEnd);
 
     it('mounts the yield with the decks it unloads, and marks each deck so it can be found', () => {
         expect(app).toMatch(/useWebEngineYield\(\{ audioRef, audioContextRef, automix \}\);/);
+        // The body, and nothing after it: the wrapper that renders it twice comes next.
+        expect(deckEnd).toBe(deckStart + deck.length);
         expect(deck).toContain(`${PLAYBACK_DECK_ATTRIBUTE}={deck}`);
         // No deck is handed a source while mpv plays the song.
         expect(deck).toContain("src={playbackRoute === 'hifi' ? undefined : automix.deckSrc(deck)}");
@@ -229,4 +237,17 @@ describe('the decks in App', () => {
             expect(head).toMatch(/if \(isHifiRoute\(\)\) return;/);
         },
     );
+
+    it('mounts those very decks: App renders AudioDecks and holds no <audio> of its own', () => {
+        const source = readSource('src/App.tsx');
+        expect(source).toMatch(/import \{ AudioDecks \} from '\.\/components\/app\/playback\/AudioDecks';/);
+        expect(source).toMatch(/const audioElement = \(\s*<AudioDecks\s/);
+        expect(source).toMatch(/<AudioDecks\s+playbackRoute=\{playbackRoute\}\s+automix=\{automix\}\s/);
+        expect(source).toMatch(/audioElement=\{audioElement\}/);
+        expect(source).not.toMatch(/<audio\b/);
+        // Both decks come out of the guarded body above, one per automix slot.
+        expect(decks).toMatch(/renderAudioDeck\(\{ \.\.\.props, deck: 'A', register: props\.automix\.registerDeckA \}\)/);
+        expect(decks).toMatch(/renderAudioDeck\(\{ \.\.\.props, deck: 'B', register: props\.automix\.registerDeckB \}\)/);
+        expect(readSource('src/components/app/playback/AudioDecks.tsx').match(/<audio\b/g)).toHaveLength(1);
+    });
 });

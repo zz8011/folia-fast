@@ -2060,28 +2060,16 @@
     }
   },
   "src/App.tsx": {
-    "@stylistic/indent": {
-      "count": 94
-    },
     "@typescript-eslint/consistent-type-imports": {
       "count": 1
     },
     "@typescript-eslint/no-explicit-any": {
       "count": 1
     },
-    "@typescript-eslint/no-floating-promises": {
-      "count": 2
-    },
     "@typescript-eslint/no-misused-promises": {
       "count": 25
     },
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 5
-    },
     "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 1
-    },
-    "@typescript-eslint/no-unnecessary-type-conversion": {
       "count": 1
     },
     "@typescript-eslint/no-unsafe-member-access": {
@@ -2094,7 +2082,7 @@
       "count": 1
     },
     "react-hooks/exhaustive-deps": {
-      "count": 17
+      "count": 12
     }
   },
   "src/bootstrap.tsx": {
@@ -2212,6 +2200,11 @@
       "count": 4
     }
   },
+  "src/components/app/AppScene.tsx": {
+    "@typescript-eslint/no-unnecessary-condition": {
+      "count": 2
+    }
+  },
   "src/components/app/AppShell.tsx": {
     "@typescript-eslint/no-misused-promises": {
       "count": 2
@@ -2283,6 +2276,11 @@
   "src/components/app/dialogs/useSettingsDialogModel.ts": {
     "@eslint-community/eslint-comments/require-description": {
       "count": 1
+    }
+  },
+  "src/components/app/hifi/useVolumePreview.ts": {
+    "react-hooks/exhaustive-deps": {
+      "count": 2
     }
   },
   "src/components/app/home/buildHomeModel.ts": {
@@ -2556,6 +2554,17 @@
       "count": 1
     },
     "react-hooks/exhaustive-deps": {
+      "count": 1
+    }
+  },
+  "src/components/app/playback/AudioDecks.tsx": {
+    "@typescript-eslint/no-floating-promises": {
+      "count": 2
+    },
+    "@typescript-eslint/no-unnecessary-condition": {
+      "count": 3
+    },
+    "@typescript-eslint/no-unnecessary-type-conversion": {
       "count": 1
     }
   },
@@ -7270,6 +7279,11 @@
       "count": 1
     },
     "dedicatus/log-module-prefix": {
+      "count": 1
+    }
+  },
+  "src/hooks/useNavidromeFavorites.ts": {
+    "react-hooks/exhaustive-deps": {
       "count": 1
     }
   },
