@@ -58,7 +58,7 @@ export function isSensitiveKey(key: string): boolean {
     return SENSITIVE_KEY_WORDS.some((word) => lower.includes(word));
 }
 
-const AUTH_SCHEME_PATTERN = /\b(Authorization\s*:\s*)?(Bearer|Basic)\s+[A-Za-z0-9_.~+\/=\-]+/gi;
+const AUTH_SCHEME_PATTERN = /\b(Authorization\s*:\s*)?(Bearer|Basic)\s+[A-Za-z0-9_.~+/=-]+/gi;
 const COOKIE_HEADER_PATTERN = /\b(Set-Cookie|Cookie)\s*:\s*("(?:\\.|[^"\\])*"|[^\r\n]*)/gi;
 const JSON_PAIR_PATTERN = /"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
 const KEY_VALUE_PATTERN = /([A-Za-z][A-Za-z0-9_-]*)\s*([=:])(?!\/\/)\s*("[^"]*"|'[^']*'|[^\s,;&}]+)/g;
@@ -85,7 +85,6 @@ function sanitizePreview(value: unknown, seen: WeakSet<object>): unknown {
     if (typeof value === 'bigint') return `${value}n`;
     if (typeof value === 'function') return '[function]';
     if (typeof value === 'symbol') return '[symbol]';
-    if (typeof value !== 'object') return String(value);
     if (seen.has(value)) return '[Circular]';
     seen.add(value);
     try {
@@ -100,6 +99,11 @@ function sanitizePreview(value: unknown, seen: WeakSet<object>): unknown {
     }
 }
 
+// JSON.stringify 的 TS 声明只写 string，运行时对不可序列化的值会返回 undefined，这里显式保留真实的可空类型。
+function stringifyMaybeUndefined(value: unknown): string | undefined {
+    return JSON.stringify(value);
+}
+
 function previewValue(value: unknown): unknown {
     if (value === undefined || value === null) return null;
     if (typeof value === 'string') return truncate(redactSensitiveText(value), MAX_PREVIEW);
@@ -109,9 +113,9 @@ function previewValue(value: unknown): unknown {
     if (typeof value === 'function') return '[function]';
     if (typeof value === 'symbol') return '[symbol]';
     try {
-        const sanitized = sanitizePreview(value, new WeakSet<object>());
-        const json = JSON.stringify(sanitized) ?? '[unserializable]';
-        return truncate(redactSensitiveText(json), MAX_PREVIEW);
+        const sanitized = sanitizePreview(value, new WeakSet());
+        const json = stringifyMaybeUndefined(sanitized);
+        return truncate(redactSensitiveText(json ?? '[unserializable]'), MAX_PREVIEW);
     } catch {
         return '[unserializable]';
     }

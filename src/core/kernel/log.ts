@@ -37,7 +37,7 @@ function safeText(value: string): string {
 }
 
 export function createTraceId(): string {
-    const cryptoApi = globalThis.crypto;
+    const cryptoApi = (globalThis as { crypto?: typeof globalThis.crypto }).crypto;
     if (cryptoApi !== undefined && typeof cryptoApi.getRandomValues === 'function') {
         const bytes = new Uint8Array(8);
         cryptoApi.getRandomValues(bytes);
@@ -59,8 +59,7 @@ function snapshotValue(value: unknown, depth = 0, seen: WeakSet<object> = new We
     if (typeof value === 'boolean') return value;
     if (typeof value === 'bigint') return `${value}n`;
     if (typeof value === 'function' || typeof value === 'symbol') return `[${typeof value}]`;
-    if (typeof value !== 'object') return String(value);
-    const object = value as object;
+    const object = value;
     if (object instanceof Error) return { name: object.name, message: safeText(object.message) };
     if (seen.has(object)) return '[Circular]';
     if (depth >= MAX_SNAPSHOT_DEPTH) return '[MaxDepth]';
@@ -116,7 +115,7 @@ export function createFlightRecorder(options: FlightRecorderOptions = {}): Fligh
     }
     const clock = options.clock ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
     const sink = options.sink;
-    const buffer: Array<Readonly<LogRecord> | undefined> = new Array(capacity);
+    const buffer: Array<Readonly<LogRecord> | undefined> = new Array<Readonly<LogRecord> | undefined>(capacity);
     let head = 0;
     let size = 0;
     let written = 0;
@@ -125,7 +124,9 @@ export function createFlightRecorder(options: FlightRecorderOptions = {}): Fligh
     let lastTs = Number.NEGATIVE_INFINITY;
 
     const record = (input: LogInput): Readonly<LogRecord> => {
-        if (input === null || typeof input !== 'object') {
+        // 运行时防御：JS 调用方可能传入 null/非对象，类型层表达不了，先落到 unknown 再判定。
+        const candidate: unknown = input;
+        if (candidate === null || typeof candidate !== 'object') {
             throw new FoliaContractError({
                 code: 'INVALID_ARGUMENT', field: 'input', path: '/input',
                 message: 'FlightRecorder.record expects a structured entry', received: input, expected: 'LogInput object',
@@ -153,10 +154,10 @@ export function createFlightRecorder(options: FlightRecorderOptions = {}): Fligh
             event: safeText(input.event),
             state_before: snapshotValue(input.state_before),
             state_after: snapshotValue(input.state_after),
-            err_code: input.err_code === null || input.err_code === undefined ? null : safeText(String(input.err_code)),
+            err_code: input.err_code === null || input.err_code === undefined ? null : safeText(input.err_code),
             cause: snapshotValue(input.cause),
-            hint: input.hint === null || input.hint === undefined ? null : safeText(String(input.hint)),
-            recovery: input.recovery === null || input.recovery === undefined ? null : safeText(String(input.recovery)),
+            hint: input.hint === null || input.hint === undefined ? null : safeText(input.hint),
+            recovery: input.recovery === null || input.recovery === undefined ? null : safeText(input.recovery),
         });
         if (size === capacity) overwritten += 1;
         else size += 1;

@@ -55,20 +55,22 @@ function invalidActionMeta(field: string, received: unknown, expected: unknown, 
 }
 
 export function createContractRegistry(): ContractRegistry {
-    const actions = new Map<string, ActionDefinition<unknown, unknown>>();
+    const actions = new Map<string, ActionDefinition>();
 
     const register = <Input, Output>(action: ActionDefinition<Input, Output>): (() => void) => {
-        if (action === null || typeof action !== 'object') {
+        // 运行时防御：JS 调用方可能传入 null/非对象，类型层表达不了，先落到 unknown 再判定。
+        const candidate: unknown = action;
+        if (candidate === null || typeof candidate !== 'object') {
             throw invalidActionMeta('action', action, 'ActionDefinition object', 'registry.register({ name, safety, validate, handler })', 'register() received a non-object.');
         }
         if (typeof action.name !== 'string' || action.name.length === 0 || action.name.trim() !== action.name) {
             throw invalidActionMeta('name', action.name, 'non-blank string without surrounding whitespace', "registry.register({ name: 'player.play', ... })", 'Action names are the public lookup key; whitespace makes invocation ambiguous.');
         }
-        if (!Array.isArray(action.safety) || action.safety.some((item) => !SAFETY_VALUES.has(item))) {
+        if (!Array.isArray(action.safety) || action.safety.some((item: unknown) => typeof item !== 'string' || !SAFETY_VALUES.has(item))) {
             throw invalidActionMeta('safety', action.safety, Object.values(SAFETY_ANNOTATIONS), "safety: ['readOnly', 'idempotent']", 'Every action must declare its safety annotations.');
         }
         if (typeof action.validate !== 'function' || typeof action.handler !== 'function') {
-            throw invalidActionMeta('handler', { validate: typeof action.validate, handler: typeof action.handler }, 'validate and handler functions', "validate: (input) => input, handler: async (validated) => validated", 'Missing validate or handler means the action cannot be guarded or executed.');
+            throw invalidActionMeta('handler', { validate: typeof action.validate, handler: typeof action.handler }, 'validate and handler functions', 'validate: (input) => input, handler: async (validated) => validated', 'Missing validate or handler means the action cannot be guarded or executed.');
         }
         if (actions.has(action.name)) {
             throw new FoliaContractError({
@@ -83,7 +85,7 @@ export function createContractRegistry(): ContractRegistry {
                 recovery: 'Choose a distinct name or unregister the old action first.',
             });
         }
-        actions.set(action.name, action as ActionDefinition<unknown, unknown>);
+        actions.set(action.name, action);
         return () => {
             actions.delete(action.name);
         };
