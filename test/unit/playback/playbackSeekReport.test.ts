@@ -90,7 +90,6 @@ const roots: Root[] = [];
  */
 const mount = (Host: (props: CoreProps) => null, initial: Stage, wired = true) => {
     const render = (stage: Stage) => {
-        usePlaybackStore.setState({ currentSong: stage.song, duration: stage.durationSec, playerState: stage.playerState });
         const props: CoreProps = {
             wired,
             analyserRef: { current: null },
@@ -99,7 +98,10 @@ const mount = (Host: (props: CoreProps) => null, initial: Stage, wired = true) =
             durationSec: stage.durationSec,
             playerState: stage.playerState,
         };
-        act(() => roots[0].render(React.createElement(Host, props)));
+        act(() => {
+            usePlaybackStore.setState({ currentSong: stage.song, duration: stage.durationSec, playerState: stage.playerState });
+            roots[0].render(React.createElement(Host, props));
+        });
     };
     roots.push(createRoot(document.createElement('div')));
     render(initial);
@@ -133,7 +135,7 @@ const pauseThenSeekToTheEndThenChange = (seekToTheEnd: () => void, Host: (props:
     currentTime.set(7);
     app.render(shortPaused);
     seekToTheEnd();
-    usePlaybackStore.setState({ currentSong: nextSong, playerState: PlayerState.IDLE });
+    act(() => usePlaybackStore.setState({ currentSong: nextSong, playerState: PlayerState.IDLE }));
     currentTime.set(0);
     app.render({ song: nextSong, durationSec: 200, playerState: PlayerState.IDLE });
     return signals();
@@ -197,6 +199,38 @@ describe('the arrow keys report their seeks to the runtime', () => {
         expect(pauseThenSeekToTheEndThenChange(() => press('ArrowRight'), KeyboardHost, false))
             .toEqual([{ idle: 1 }, { skip: 1, earlyExit: 1 }]);
         expect(seeks()).toEqual([]);
+    });
+
+    it('does not seek or report a seek when the player has no current song', () => {
+        usePlaybackStore.setState({ currentSong: null, audioSrc: 'blob:song', playbackRoute: 'web', playerState: PlayerState.PAUSED, duration: 0 });
+        const onSeek = vi.fn<(fromSec: number, toSec: number) => void>();
+        function EmptyHost() {
+            usePlaybackInteractionBridge({
+                stageActiveEntryKind: null,
+                isNowPlayingStageActive: false,
+                audioRef: deckRef,
+                seekDuringTransition: () => false,
+                onSeek,
+                stageLyricsClockRef,
+                cyclePlayerChromeVisibilityMode: () => undefined,
+                handleNextTrack: () => undefined,
+                handlePrevTrack: () => undefined,
+                navigateBackFromPlayer: () => undefined,
+                pausePlayback: () => undefined,
+                resumePlayback: async () => undefined,
+                syncStageLyricsClock: () => undefined,
+            });
+            return null;
+        }
+        const root = createRoot(document.createElement('div'));
+        roots.push(root);
+        act(() => root.render(React.createElement(EmptyHost)));
+        currentTime.set(10);
+        press('ArrowRight');
+        press('ArrowLeft');
+        expect(onSeek).not.toHaveBeenCalled();
+        expect(deckRef.current!.currentTime).toBe(0);
+        expect(currentTime.get()).toBe(10);
     });
 });
 

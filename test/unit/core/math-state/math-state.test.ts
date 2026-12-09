@@ -438,6 +438,23 @@ describe('6. PR3-R2 硬化：fail-closed / 序列围栏 / 无超调 / 圆权重�
         }
     });
 
+    it('resetTrackContext 重算的诊断熵与衰减后 posterior 一致（不是硬编码回 1）', () => {
+        const engine = createMathStateEngine();
+        const obs = STATE_MEANS.subarray(0, OBS_DIM);
+        // 先收敛到 DeepFocus，让后验偏离均匀，再触发曲首衰减。
+        engine.step(obs, 1000, 1);
+        engine.resetTrackContext(2, 1016);
+
+        let h = 0;
+        for (let s = 0; s < STATE_COUNT; s += 1) {
+            const pr = engine.state[STATE_LAYOUT.POSTERIOR + s];
+            h -= pr * Math.log(pr + 1e-12);
+        }
+        const expected = Math.min(1, Math.max(0, h / Math.log(STATE_COUNT)));
+        expect(expected).toBeLessThan(1);
+        expect(engine.state[STATE_LAYOUT.ENTROPY]).toBeCloseTo(expected, 6);
+    });
+
     it('熵突增无超调（正向 + 反向）', () => {
         // 正向：x=0 → target=1，H=0 一步后 H=1 骤增
         const xf = new Float32Array([0, 0, 0, 0, 0]);

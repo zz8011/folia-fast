@@ -502,6 +502,13 @@ describe('foliaCoreRuntime Wave 3C 运行核闭环加固', () => {
                 [1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [1, 1, 1, 1, Number.NaN],
             ],
         })).toThrow(FoliaContractError);
+        // 1e40 在 double 里有限、Math.fround 之后是 Infinity：只还原成 Number.isFinite 就会放行，这里必须拒收。
+        expect(() => createFoliaCoreRuntime({
+            stateTargets: [
+                [1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [1e40, 1, 1, 1, 1],
+            ],
+        })).toThrow(FoliaContractError);
         const rows = Array.from({ length: 6 }, (_unused, s) => [0.1 * (s + 1), 0.1, 0.1, 0.1, 30]);
         const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, stateTargets: rows });
         runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);

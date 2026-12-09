@@ -178,7 +178,12 @@ export function createMathStateEngine(config: MathStateConfig = {}): MathStateEn
             }
         }
         slab[STATE_LAYOUT.DOMINANT_STATE] = dom;
-        slab[STATE_LAYOUT.ENTROPY] = 1;
+        // 诊断熵由衰减后的真实 posterior 重算，与 hmm.advance 的归一化香农熵同一口径。
+        let h = 0;
+        for (let s = 0; s < STATE_COUNT; s += 1) {
+            h -= posterior[s] * Math.log(posterior[s] + 1e-12);
+        }
+        slab[STATE_LAYOUT.ENTROPY] = Math.min(1, Math.max(0, h / Math.log(STATE_COUNT)));
         slab[STATE_LAYOUT.SEQ] = lastSeq;
         if (Number.isFinite(lastMonoMs)) {
             slab[STATE_LAYOUT.LAST_MONO_MS] = lastMonoMs;

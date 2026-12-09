@@ -74,9 +74,9 @@ export interface FoliaCoreRuntime {
     dispose(): void;
 }
 
-const fail = (field: string, message: string, received: unknown): never => {
+function fail(field: string, message: string, received: unknown): never {
     throw new FoliaContractError({ code: 'INVALID_ARGUMENT', field, message, received });
-};
+}
 
 /** Float32 能装下的有限值：1e40 这类数在 double 里有限，写进 Float32Array 却静默溢出成 Infinity。 */
 const isFloat32Finite = (value: number): boolean => Number.isFinite(value) && Number.isFinite(Math.fround(value));
@@ -111,8 +111,8 @@ const validateStateTargets = (raw: ArrayLike<ArrayLike<number>>): number[][] => 
     }
     const matrix: number[][] = [];
     for (let s = 0; s < STATE_NAMES.length; s += 1) {
-        const row = raw[s];
-        if (row === undefined || row === null || row.length !== CONTROL_NAMES.length) {
+        const row = raw[s] as ArrayLike<number> | null | undefined;
+        if (row == null || row.length !== CONTROL_NAMES.length) {
             fail(`stateTargets[${s}]`, `stateTargets[${s}] must have ${CONTROL_NAMES.length} finite values`, row);
         }
         const copy: number[] = [];
@@ -168,7 +168,6 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
 
     let lastRms = 0;
     let lastFlux = 0;
-    let lastNowMs = 0;
     let lastPlaybackPositionMs = 0;
     let manualTargetOverride = false;
     let lastError: string | null = null;
@@ -237,7 +236,6 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         obs[0] = frame.rms;
         obs[1] = frame.spectralFlux;
         observer.step(obs, nowMs);
-        lastNowMs = nowMs;
         applyPosteriorTargets();
         try {
             recorder?.record({
@@ -275,7 +273,6 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             obs[EVENT_CHANNELS[channel]] = value;
         }
         observer.step(obs, nowMs);
-        lastNowMs = nowMs;
         applyPosteriorTargets();
         try {
             recorder?.record({

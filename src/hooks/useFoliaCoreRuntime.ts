@@ -85,15 +85,13 @@ export const useFoliaCoreRuntime = (options: UseFoliaCoreRuntimeOptions): FoliaC
         };
     }, [createCore]);
 
-    // 复用采样缓冲（1024 点）：每拍不再新分配采样数组；飞行记录器每拍仍会为 audio_frame 记录分配对象。
+    // 复用 1024 点采样缓冲，飞行记录器每拍仍会为 audio_frame 记录分配对象。
     const [pcmBuf] = useState(() => new Float32Array(FRAME_SIZE));
     const analyserReadBufRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 
     const readAnalyserFrame = useCallback((analyser: AnalyserNode): Float32Array => {
-        // getFloatTimeDomainData 对长短不一的数组不抛 IndexSizeError（Chrome 实测）：只写数组的前
-        // min(fftSize, length) 个元素，其余保持原值；写进去的整窗里末尾是最新采样。运行时固定消费 1024 点，
-        // 所以窗口比帧长就读满整个窗口再取最新的 1024 点；比帧短就右对齐写进帧尾、帧首清零——留白不清会带着
-        // 上一块 analyser 的旧采样。
+        // getFloatTimeDomainData 只写前 min(fftSize, length) 个元素、窗口末是最新采样；窗口比 1024 帧
+        // 长取最新 1024 点，比帧短右对齐写帧尾、帧首清零，避免带上旧采样。
         const size = analyser.fftSize;
         if (size === pcmBuf.length) {
             analyser.getFloatTimeDomainData(pcmBuf);
@@ -139,7 +137,10 @@ export const useFoliaCoreRuntime = (options: UseFoliaCoreRuntimeOptions): FoliaC
     // 切歌会被记成从 0 秒离开，判成早退。
     const sampleElapsed = useCallback((): void => {
         const song = usePlaybackStore.getState().currentSong;
-        if ((song === null ? null : getPlaybackSongKey(song)) === prevSongRef.current.key) {
+        const currentSongKey = song === null ? null : getPlaybackSongKey(song);
+        // 无歌态（currentSongKey === null）绝不采样：钟面可能还停在上一首的离开位置，采了会把陈旧
+        // 进度记成离开位置，等下一首真正切走时把“听过整首”误判成早退。
+        if (currentSongKey !== null && currentSongKey === prevSongRef.current.key) {
             lastElapsedSecRef.current = currentTime.get();
         }
     }, []);
