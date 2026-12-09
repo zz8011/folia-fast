@@ -1,7 +1,7 @@
 // 声明式契约注册表：注册即声明安全语义，invoke 统一做存在性、入参防线、前后态记录与错误归一。
 import { FoliaContractError, suggestField, toFoliaError } from './errors.ts';
 import { checkSafeKeys } from './schema.ts';
-import { createTraceId, type FlightRecorder } from './log.ts';
+import { createTraceId, type FlightRecorder, type LogInput, type LogRecord } from './log.ts';
 
 export const CONTRACT_VERSION = 'folia-contract/2.0' as const;
 
@@ -54,6 +54,16 @@ function invalidActionMeta(field: string, received: unknown, expected: unknown, 
     });
 }
 
+// 记录失败（载荷含 throwing getter / revoked Proxy / sink 异常）绝不能掩盖原始契约错误或成功结果。
+function safeRecord(recorder: FlightRecorder | undefined, input: LogInput): Readonly<LogRecord> | undefined {
+    if (recorder === undefined) return undefined;
+    try {
+        return recorder.record(input);
+    } catch {
+        return undefined;
+    }
+}
+
 export function createContractRegistry(): ContractRegistry {
     const actions = new Map<string, ActionDefinition>();
 
@@ -85,13 +95,29 @@ export function createContractRegistry(): ContractRegistry {
                 recovery: 'Choose a distinct name or unregister the old action first.',
             });
         }
-        actions.set(action.name, action);
+        const entry = action;
+        const registeredName = action.name;
+        actions.set(registeredName, entry);
         return () => {
-            actions.delete(action.name);
+            if (actions.get(registeredName) === entry) actions.delete(registeredName);
         };
     };
 
     const invoke = async <Output = unknown>(name: string, input?: unknown, ctx: ContractInvokeContext = {}): Promise<Output> => {
+        // 入口防线：非法名直接结构化拒绝，绝不流入 suggestField 触发裸 TypeError。
+        if (typeof name !== 'string' || name.trim().length === 0) {
+            throw new FoliaContractError({
+                code: 'INVALID_ARGUMENT',
+                field: 'name',
+                path: '/name',
+                message: 'invoke expects a non-blank action name string',
+                received: name,
+                expected: 'non-blank string action name',
+                fixExample: "registry.invoke('player.play', input)",
+                hint: 'Non-string or blank names are rejected before lookup; dispatch never guesses silently.',
+                recovery: 'Pass the exact registered name as the first argument.',
+            });
+        }
         const traceId = typeof ctx.traceId === 'string' && ctx.traceId.length > 0 ? ctx.traceId : createTraceId();
         const recorder = ctx.recorder;
         const action = actions.get(name);
@@ -108,7 +134,7 @@ export function createContractRegistry(): ContractRegistry {
                 hint: suggestion === null ? 'No registered action is close to this name.' : `Did you mean "${suggestion}"?`,
                 recovery: 'Register the action or correct the name; dispatch never guesses silently.',
             });
-            recorder?.record({
+            safeRecord(recorder, {
                 trace_id: traceId, module: 'contract', event: 'invoke_rejected',
                 state_before: input, err_code: error.code, cause: error, hint: error.hint, recovery: error.recovery,
             });
@@ -121,33 +147,38 @@ export function createContractRegistry(): ContractRegistry {
             validated = await action.validate(input);
         } catch (cause) {
             const error = toFoliaError(cause, { code: 'INVALID_ARGUMENT', path: '/input' });
-            recorder?.record({
+            safeRecord(recorder, {
                 trace_id: traceId, module: 'contract', event: 'invoke_rejected',
                 state_before: input, err_code: error.code, cause: error, hint: error.hint, recovery: error.recovery,
             });
             throw error;
         }
 
-        recorder?.record({
+        // invoke_start 一次性捕获不可变初态快照，invoke_ok / invoke_error 复用，避免 handler 原地改写入参污染日志。
+        const startEntry = safeRecord(recorder, {
             trace_id: traceId, module: 'contract', event: 'invoke_start',
             state_before: validated,
         });
+        const stateBefore = startEntry === undefined ? null : startEntry.state_before;
+
+        let output: unknown;
         try {
-            const output = await action.handler(validated, { traceId, recorder });
-            recorder?.record({
-                trace_id: traceId, module: 'contract', event: 'invoke_ok',
-                state_before: validated, state_after: output,
-            });
-            return output as Output;
+            output = await action.handler(validated, { traceId, recorder });
         } catch (cause) {
             const error = toFoliaError(cause);
-            recorder?.record({
+            safeRecord(recorder, {
                 trace_id: traceId, module: 'contract', event: 'invoke_error',
-                state_before: validated, state_after: null, err_code: error.code,
+                state_before: stateBefore, state_after: null, err_code: error.code,
                 cause: error, hint: error.hint, recovery: error.recovery,
             });
             throw error;
         }
+        // invoke_ok 记录移到 handler try 之外：返回值快照抛错也不能把成功调用误判成失败。
+        safeRecord(recorder, {
+            trace_id: traceId, module: 'contract', event: 'invoke_ok',
+            state_before: stateBefore, state_after: output,
+        });
+        return output as Output;
     };
 
     return {

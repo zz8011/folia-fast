@@ -27,6 +27,7 @@ import {
     suggestField,
     toFoliaError,
 } from '../../../../src/core/kernel/index.ts';
+import type { FlightRecorder, LogRecord } from '../../../../src/core/kernel/index.ts';
 
 function capture(run: () => unknown): FoliaContractError {
     try {
@@ -46,6 +47,17 @@ async function captureAsync(promise: Promise<unknown>): Promise<FoliaContractErr
         return error as FoliaContractError;
     }
     throw new Error('expected a FoliaContractError rejection');
+}
+
+function throwingRecorder(): FlightRecorder {
+    return {
+        record(): Readonly<LogRecord> {
+            throw new Error('recorder exploded');
+        },
+        dumpRecent: () => [],
+        dumpByTrace: () => [],
+        snapshotStats: () => Object.freeze({ capacity: 0, size: 0, written: 0, overwritten: 0, sink_errors: 0, last_ts_mono_ms: null }),
+    };
 }
 
 function nestJson(levels: number): string {
@@ -528,6 +540,252 @@ describe('contract registry: concurrent invokes stay observable, never silent', 
         expect(CONTRACT_VERSION).toBe('folia-contract/2.0');
         expect(Object.isFrozen(SAFETY_ANNOTATIONS)).toBe(true);
         expect(SAFETY_ANNOTATIONS.destructive).toBe('destructive');
+    });
+});
+
+describe('P2 debt regression: non-contract escapes, mutation kills and hardening', () => {
+    it('renders objects without a callable toString in receivedText without a bare TypeError', () => {
+        const error = capture(() => assertIntRange(Object.create(null), 0, 10, { field: 'x' }));
+        expect(error.code).toBe('INVALID_ARGUMENT');
+        expect(error.message).toContain('[object Object]');
+    });
+
+    it('rejects non-string or blank action names with a structured error before lookup', async () => {
+        const registry = createContractRegistry();
+        registry.register({ name: 'ok', safety: [], validate: (input) => input, handler: () => ({}) });
+        for (const bad of [undefined, null, 42, {}, '   ']) {
+            const error = await captureAsync(registry.invoke(bad as never, {}, {}));
+            expect(error.code).toBe('INVALID_ARGUMENT');
+            expect(error.field).toBe('name');
+        }
+    });
+
+    it('does not let a throwing payload mask the unknown-action contract error', async () => {
+        const registry = createContractRegistry();
+        const payload: Record<string, unknown> = {};
+        Object.defineProperty(payload, 'boom', {
+            enumerable: true,
+            get() { throw new Error('getter exploded'); },
+        });
+        const error = await captureAsync(registry.invoke('missing', payload, { recorder: createFlightRecorder() }));
+        expect(error.code).toBe('INVALID_ARGUMENT');
+        expect(error.field).toBe('action');
+        expect(error.message).toContain('missing');
+    });
+
+    it('keeps the original validation error when the recorder throws', async () => {
+        const registry = createContractRegistry();
+        registry.register({
+            name: 'validated',
+            safety: ['readOnly'],
+            validate: () => { throw new FoliaContractError({ code: 'INVALID_ARGUMENT', field: 'x', path: '/x' }); },
+            handler: () => 'unreachable',
+        });
+        const error = await captureAsync(registry.invoke('validated', {}, { recorder: throwingRecorder() }));
+        expect(error.code).toBe('INVALID_ARGUMENT');
+        expect(error.field).toBe('x');
+    });
+
+    it('keeps the original handler error when the recorder throws', async () => {
+        const registry = createContractRegistry();
+        registry.register({
+            name: 'boom',
+            safety: [],
+            validate: (input) => input,
+            handler: () => { throw new Error('backend down'); },
+        });
+        const error = await captureAsync(registry.invoke('boom', {}, { recorder: throwingRecorder() }));
+        expect(error.code).toBe('INTERNAL_INVARIANT');
+        expect(error.cause).toBeInstanceOf(Error);
+    });
+
+    it('resolves a committed invoke when the return snapshot throws', async () => {
+        let sideEffects = 0;
+        const recorder = createFlightRecorder({ capacity: 16 });
+        const registry = createContractRegistry();
+        registry.register<unknown, { done: boolean }>({
+            name: 'commit.getter',
+            safety: ['destructive'],
+            validate: (input) => input,
+            handler: () => {
+                sideEffects += 1;
+                const output: Record<string, unknown> = { done: true };
+                Object.defineProperty(output, 'boom', { enumerable: true, get() { throw new Error('getter exploded'); } });
+                return output as unknown as { done: boolean };
+            },
+        });
+        const output = await registry.invoke<{ done: boolean }>('commit.getter', {}, { recorder });
+        expect(output.done).toBe(true);
+        expect(sideEffects).toBe(1);
+        expect(recorder.dumpRecent().some((entry) => entry.event === 'invoke_error')).toBe(false);
+    });
+
+    it('resolves a committed invoke when the return value is a revoked proxy', async () => {
+        let sideEffects = 0;
+        const recorder = createFlightRecorder({ capacity: 16 });
+        const registry = createContractRegistry();
+        registry.register<unknown, { ok: boolean; nested: unknown }>({
+            name: 'commit.proxy',
+            safety: ['destructive'],
+            validate: (input) => input,
+            handler: () => {
+                sideEffects += 1;
+                const { proxy, revoke } = Proxy.revocable({ done: true }, {});
+                revoke();
+                return { ok: true, nested: proxy };
+            },
+        });
+        await expect(registry.invoke('commit.proxy', {}, { recorder })).resolves.toBeDefined();
+        expect(sideEffects).toBe(1);
+        expect(recorder.dumpRecent().some((entry) => entry.event === 'invoke_error')).toBe(false);
+    });
+
+    it('does not let an old disposer delete a re-registered action', async () => {
+        const registry = createContractRegistry();
+        let calledB = false;
+        const disposeA = registry.register({ name: 'shared', safety: ['readOnly'], validate: (input) => input, handler: () => 'A' });
+        disposeA();
+        registry.register({ name: 'shared', safety: ['readOnly'], validate: (input) => input, handler: () => { calledB = true; return 'B'; } });
+        disposeA();
+        expect(registry.has('shared')).toBe(true);
+        await registry.invoke('shared');
+        expect(calledB).toBe(true);
+    });
+
+    it('counts UTF-8 bytes rather than characters for safeJsonParse limits', () => {
+        const payload = JSON.stringify({ text: '中文'.repeat(22) });
+        expect(payload.length).toBeLessThanOrEqual(64);
+        const error = capture(() => safeJsonParse(payload, { maxBytes: 64 }));
+        expect(error.code).toBe('PAYLOAD_TOO_LARGE');
+    });
+
+    it('keeps recording when the FlightRecorder sink throws', () => {
+        const recorder = createFlightRecorder({ capacity: 4, sink: () => { throw new Error('sink down'); } });
+        const entry = recorder.record({ module: 'm', event: 'e' });
+        expect(entry.module).toBe('m');
+        expect(recorder.dumpRecent()).toHaveLength(1);
+        expect(recorder.snapshotStats().sink_errors).toBe(1);
+    });
+
+    it('redacts plaintext from FoliaContractError.toJSON without the log layer', () => {
+        const error = new FoliaContractError({ code: 'INVALID_ARGUMENT', field: 'token', received: 'tok_m10_received', message: 'token=token_secret_m10' });
+        expect(error.toJSON().received).toBe('[REDACTED]');
+        const json = JSON.stringify(error.toJSON());
+        expect(json).not.toContain('tok_m10_received');
+        expect(json).not.toContain('token_secret_m10');
+    });
+
+    it('freezes FoliaContractError instances against reassignment', () => {
+        const error = new FoliaContractError({ code: 'TIMEOUT' });
+        expect(Object.isFrozen(error)).toBe(true);
+        expect(() => { (error as { code: string }).code = 'X'; }).toThrow(TypeError);
+    });
+
+    it('isolates recorded snapshots from later in-place mutation of caller objects', () => {
+        const recorder = createFlightRecorder({ capacity: 4 });
+        const nested = { count: 1 };
+        recorder.record({ module: 'm', event: 'e', state_before: { nested } });
+        nested.count = 99;
+        const snap = recorder.dumpRecent()[0].state_before as { nested: { count: number } };
+        expect(snap.nested.count).toBe(1);
+    });
+
+    it('walks sparse arrays by index without throwing on holes', () => {
+        expect(() => checkSafeKeys(new Array(2))).not.toThrow();
+        const sparse = new Array(3) as unknown[];
+        sparse[1] = { token: 'x' };
+        expect(() => checkSafeKeys(sparse)).not.toThrow();
+    });
+
+    it('captures state_before once before the handler can mutate the validated input', async () => {
+        const recorder = createFlightRecorder({ capacity: 16 });
+        const registry = createContractRegistry();
+        registry.register<{ count: number }, { done: boolean }>({
+            name: 'mutate',
+            safety: ['readOnly'],
+            validate: (input) => input as { count: number },
+            handler: (validated) => {
+                validated.count = 99;
+                return { done: true };
+            },
+        });
+        await registry.invoke('mutate', { count: 1 }, { recorder });
+        const start = recorder.dumpRecent().find((entry) => entry.event === 'invoke_start');
+        const ok = recorder.dumpRecent().find((entry) => entry.event === 'invoke_ok');
+        expect(start).toBeDefined();
+        expect(ok).toBeDefined();
+        expect((start!.state_before as { count: number }).count).toBe(1);
+        expect((ok!.state_before as { count: number }).count).toBe(1);
+        expect((ok!.state_after as { done: boolean }).done).toBe(true);
+    });
+
+    it('preserves redacted stack and a bounded cause chain on Error snapshots', () => {
+        const recorder = createFlightRecorder({ capacity: 8 });
+        const inner = new Error('inner token=tok_cause_secret');
+        const outer = new Error('outer', { cause: inner });
+        outer.stack = 'Error: outer\n    at fake (x.js:1:1) cookie=stack_secret';
+        recorder.record({ module: 'm', event: 'e', cause: outer });
+        const snap = recorder.dumpRecent()[0].cause as { name: string; message: string; stack: string; cause: { message: string } };
+        expect(snap.name).toBe('Error');
+        expect(snap.stack).toContain('[REDACTED]');
+        expect(snap.stack).not.toContain('stack_secret');
+        expect(snap.cause.message).not.toContain('tok_cause_secret');
+        expect(snap.cause.message).toContain('[REDACTED]');
+    });
+
+    it('bounds deeply nested Error cause chains at the snapshot depth limit', () => {
+        let cause: Error = new Error('leaf');
+        for (let index = 0; index < 8; index += 1) cause = new Error(`level${index}`, { cause });
+        const recorder = createFlightRecorder({ capacity: 4 });
+        recorder.record({ module: 'm', event: 'e', cause });
+        let node: unknown = recorder.dumpRecent()[0].cause;
+        let depth = 0;
+        while (typeof node === 'object' && node !== null && 'cause' in node) {
+            node = (node as { cause: unknown }).cause;
+            depth += 1;
+        }
+        expect(depth).toBe(4);
+        expect(node).toBe('[MaxDepth]');
+    });
+
+    it('freezes nested snapshot objects so consumers cannot mutate history', () => {
+        const recorder = createFlightRecorder({ capacity: 4 });
+        recorder.record({ module: 'm', event: 'e', state_before: { count: 1, nested: { x: 2 }, list: [1, 2, 3] } });
+        const state = recorder.dumpRecent()[0].state_before as { count: number; nested: { x: number }; list: number[] };
+        expect(Object.isFrozen(state)).toBe(true);
+        expect(Object.isFrozen(state.nested)).toBe(true);
+        expect(Object.isFrozen(state.list)).toBe(true);
+        expect(() => { state.count = 99; }).toThrow(TypeError);
+    });
+
+    it('preserves a JSON-parsed __proto__ key without rewriting the snapshot prototype', () => {
+        const payload = JSON.parse('{"__proto__":{"polluted":1}}') as Record<string, unknown>;
+        const recorder = createFlightRecorder({ capacity: 4 });
+        recorder.record({ module: 'm', event: 'e', state_before: payload });
+        const snap = recorder.dumpRecent()[0].state_before as Record<string, unknown>;
+        expect(Object.getPrototypeOf(snap)).toBe(Object.prototype);
+        expect(Object.keys(snap)).toContain('__proto__');
+        expect(JSON.stringify(snap)).toContain('"__proto__"');
+    });
+
+    it('preserves a JSON-parsed __proto__ key in FoliaContractError.toJSON preview', () => {
+        const error = new FoliaContractError({ code: 'INVALID_ARGUMENT', received: JSON.parse('{"__proto__":{"polluted":1}}') });
+        const received = error.toJSON().received as string;
+        expect(received).toContain('"__proto__"');
+    });
+
+    it('redacts non-string JSON credentials, single-quoted pairs and semicolon cookie assignments', () => {
+        expect(redactSensitiveText('{"token":12345678}')).not.toContain('12345678');
+        expect(redactSensitiveText('{"password":true}')).toBe('{"password": "[REDACTED]"}');
+        expect(redactSensitiveText("{'token': 'abc123', 'password': 'pw9'}")).not.toContain('abc123');
+        expect(redactSensitiveText("{'token': 'abc123', 'password': 'pw9'}")).not.toContain('pw9');
+        expect(redactSensitiveText('cookie=MUSIC_U=a; __csrf=b; other=c')).toBe('cookie=[REDACTED]');
+    });
+
+    it('redacts non-Error sensitive objects in the toFoliaError fallback', () => {
+        const error = toFoliaError({ token: 'raw_token_secret' });
+        expect(error.message).not.toContain('raw_token_secret');
+        expect(JSON.stringify(error.toJSON())).not.toContain('raw_token_secret');
     });
 });
 
