@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type * as ReactI18next from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FoliaContractError } from '@/core/kernel';
+import type * as CoreRuntimeModule from '@/core/runtime/index';
 import {
     createBlendCancelController,
     type BlendAutomixSurface,
@@ -16,13 +17,13 @@ import { useAppWindowActions, type UseAppWindowActionsResult } from '@/component
 import { buildDebugSnapshot } from '@/components/app/presentation/buildDebugSnapshot';
 import { useFoliaCoreRuntime, type FoliaCoreDebugHandle, type UseFoliaCoreRuntimeOptions } from '@/hooks/useFoliaCoreRuntime';
 import { currentTime } from '@/stores/motionSignals';
-import type { TransitionDisplay } from '@/stores/usePlaybackStore';
+import { usePlaybackStore, type TransitionDisplay } from '@/stores/usePlaybackStore';
 import { useStatusMessageStore } from '@/stores/useStatusMessageStore';
 import { PlayerState, type Album, type Artist, type DualTheme, type SongResult } from '@/types';
-
+import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
 // test/unit/hooks/useFoliaCoreRuntime.test.ts
-// 运行时核的真实主链接线，以及为它瘦身 App.tsx 时抽出去的三块：采样定时器只在播放时转、交互事件按约定归一化、
-// 卸载后不留定时器/窗口句柄/活着的运行时；混音取消控制器、窗口动作、调试快照与抽离前逐字等价。
+// 运行时核的真实主链接线，以及宿主侧围着它的三块：采样定时器只在播放时转、交互事件按约定归一化、
+// 卸载后不留定时器/窗口句柄/活着的运行时；混音取消控制器、窗口动作、调试快照，和 App.tsx 交给它们的接线。
 
 const external = vi.hoisted(() => ({
     cancelPendingPause: vi.fn<() => boolean>(),
@@ -32,6 +33,9 @@ const external = vi.hoisted(() => ({
     seekExternalSongIfNotLoaded: vi.fn<(time: number, playSong: unknown) => boolean>(),
     resolveSongCatalogRef: vi.fn(),
 }));
+
+/** 本文件建过的每一个运行时核，按建立顺序。要盯 pushAudioFrame 收到什么时取最后一个：那是活着的那个。 */
+const runtimes = vi.hoisted((): Array<{ pushAudioFrame(pcm: Float32Array, sampleRate: number, nowMs: number): void }> => []);
 
 const t = vi.hoisted(() => (key: string) => key);
 
@@ -46,6 +50,18 @@ vi.mock('react-i18next', async importOriginal => ({
     // 真实的 useTranslation 在语言不变时给同一个 t；这里同样给稳定引用，回调身份才和线上一致。
     useTranslation: () => ({ t }),
 }));
+// 真核照常建，只是把建出来的实例记下来：采样率只经 pushAudioFrame 的入参可见，公开快照里没有它。
+vi.mock('@/core/runtime/index', async importOriginal => {
+    const actual = await importOriginal<typeof CoreRuntimeModule>();
+    return {
+        ...actual,
+        createFoliaCoreRuntime: (options?: Parameters<typeof actual.createFoliaCoreRuntime>[0]) => {
+            const runtime = actual.createFoliaCoreRuntime(options);
+            runtimes.push(runtime);
+            return runtime;
+        },
+    };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,22 +88,53 @@ const setDebugHandle = (handle: FoliaCoreDebugHandle | undefined) => {
     (window as unknown as DebugWindow).__foliaCoreDebug = handle;
 };
 
+const songs = new Map<string, SongResult>();
+/** 一首本地歌，连同它在 App 眼里的播放键：hook 收到的 songKey 与 store 里的 currentSong 必须是同一首。 */
+const track = (id: string): { key: string; song: SongResult } => {
+    const song = { id, name: id, isLocal: true, localRef: { songId: id }, sourceRef: { kind: 'local', mediaId: id } } as unknown as SongResult;
+    const key = getPlaybackSongKey(song);
+    songs.set(key, song);
+    return { key, song };
+};
+const firstTrack = track('song-a');
+
 const baseProps = (overrides: Partial<UseFoliaCoreRuntimeOptions> = {}): UseFoliaCoreRuntimeOptions => ({
     analyserRef: { current: null },
     playerState: PlayerState.PAUSED,
-    currentSongId: 'song-a',
+    songKey: firstTrack.key,
     durationSec: 200,
     effectiveVolume: 0.5,
     ...overrides,
 });
 
+/**
+ * App 的 currentSong / playerState 取自 usePlaybackStore，hook 靠 store 认“钟面上的进度属于哪首歌”。
+ * 线上也是这个次序：store 先动，React 才提交。
+ */
+const syncStore = (props: UseFoliaCoreRuntimeOptions): void => {
+    usePlaybackStore.setState({
+        currentSong: props.songKey === null ? null : songs.get(props.songKey) ?? null,
+        playerState: props.playerState,
+    });
+};
+
 /** 一份假的 AnalyserNode：`fill` 往调用方给的缓冲里写采样。 */
-const createAnalyser = (fftSize = 1024, fill: (index: number, length: number) => number = () => 0.25) => {
+const createAnalyser = (fftSize = 1024, fill: (index: number, length: number) => number = () => 0.25, sampleRate = 44100) => {
     const read = vi.fn((target: Float32Array<ArrayBuffer>) => {
         for (let index = 0; index < target.length; index += 1) target[index] = fill(index, target.length);
     });
-    const analyser = { fftSize, context: { sampleRate: 44100 }, getFloatTimeDomainData: read } as unknown as AnalyserNode;
+    const analyser = { fftSize, context: { sampleRate }, getFloatTimeDomainData: read } as unknown as AnalyserNode;
     return { analyser, read };
+};
+
+/** 一首很响、频谱每拍都在变的歌：每拍换一段确定性伪随机噪声，幅度 ±1.55（rms ≈ 0.9），谱通量顶到钳位后的 1。 */
+const createLoudAnalyser = () => {
+    let beat = 0;
+    return createAnalyser(1024, (index) => {
+        if (index === 0) beat += 1;
+        const scrambled = Math.sin(index * 12.9898 + beat * 78.233) * 43758.5453;
+        return ((scrambled - Math.floor(scrambled)) * 2 - 1) * 1.55;
+    });
 };
 
 const flightRecords = () => debugHandle()!.dumpFlightRecorder();
@@ -95,6 +142,9 @@ const flightRecords = () => debugHandle()!.dumpFlightRecorder();
 const userSignals = () => flightRecords()
     .filter(record => record.module === 'runtime' && record.event === 'user_event')
     .map(record => record.state_before);
+const stateName = (): string => debugHandle()!.snapshot().stateName;
+/** 活着的那个运行时核（非 StrictMode 下就是唯一建过的那个）。 */
+const liveRuntime = () => runtimes.at(-1)!;
 
 const mount = (initial: UseFoliaCoreRuntimeOptions, options: { strict?: boolean; reportOnMount?: boolean } = {}) => {
     const captured: { handle: ReturnType<typeof useFoliaCoreRuntime> | null } = { handle: null };
@@ -111,12 +161,21 @@ const mount = (initial: UseFoliaCoreRuntimeOptions, options: { strict?: boolean;
     const root: Root = createRoot(document.createElement('div'));
     roots.push(root);
     const render = (props: UseFoliaCoreRuntimeOptions) => {
+        syncStore(props);
         const probe = React.createElement(Probe, props);
         act(() => { root.render(options.strict ? React.createElement(StrictMode, null, probe) : probe); });
     };
     render(initial);
     return {
         render,
+        /**
+         * 切歌的同步段（usePlaybackQueueController.playSong）：store 里的歌已换、钟面归零、transport 落 IDLE，
+         * 而 React 还没提交——夹在中间的那一拍 64ms tick 就落在这里。
+         */
+        landSongInStore: (props: UseFoliaCoreRuntimeOptions) => {
+            syncStore(props);
+            currentTime.set(0);
+        },
         unmount: () => { act(() => root.unmount()); },
         handle: () => {
             if (captured.handle === null) throw new Error('useFoliaCoreRuntime is not mounted');
@@ -130,6 +189,7 @@ describe('useFoliaCoreRuntime', () => {
         vi.useFakeTimers();
         currentTime.set(0);
         setDebugHandle(undefined);
+        runtimes.length = 0;
     });
 
     it('mounts a frozen read-only debug handle whose snapshot carries every control field and the newest records', () => {
@@ -200,6 +260,50 @@ describe('useFoliaCoreRuntime', () => {
         expect(debugHandle()!.snapshot().rms).toBeCloseTo(1, 6);
     });
 
+    it('drops the samples an older, longer read buffer left behind when the analyser shrinks', () => {
+        const big = createAnalyser(4096, () => 1);
+        const app = mount(playing(firstTrack.key, 200, big.analyser));
+        vi.advanceTimersByTime(64);
+        expect(debugHandle()!.snapshot().rms).toBeCloseTo(1, 6);
+
+        // 换了一块窗口更短、此刻静音的 analyser：读缓冲若还按上一块的长度留着，尾部就是上一块的旧采样。
+        const shorter = createAnalyser(2048, () => 0);
+        app.render(playing(firstTrack.key, 200, shorter.analyser));
+        vi.advanceTimersByTime(64);
+        expect(shorter.read.mock.calls[0][0]).toHaveLength(2048);
+        expect(debugHandle()!.snapshot().rms).toBe(0);
+    });
+
+    it('right-aligns a shorter analyser window in the frame and clears the room the last one left', () => {
+        const wide = createAnalyser(2048, () => 1);
+        const app = mount(playing(firstTrack.key, 200, wide.analyser));
+        vi.advanceTimersByTime(64);
+
+        // 窗口缩到 512：读进帧的尾半段，帧首清零——不清的话上一拍留下的还是 1，rms 会停在 1。
+        const narrow = createAnalyser(512, () => 1);
+        app.render(playing(firstTrack.key, 200, narrow.analyser));
+        vi.advanceTimersByTime(128);
+        const [first] = narrow.read.mock.calls[0];
+        const [second] = narrow.read.mock.calls[1];
+        expect(first).toHaveLength(512);
+        expect(first.buffer).toBe(second.buffer);
+        expect(first.byteOffset).toBe(2048);
+        expect(first.byteLength).toBe(2048);
+        expect(debugHandle()!.snapshot().rms).toBeCloseTo(Math.SQRT1_2, 6);
+    });
+
+    it("passes the analyser's own sample rate along with every frame, and only falls back when it reports none", () => {
+        for (const [reported, expected] of [[44_100, 44_100], [96_000, 96_000], [48_000, 48_000], [0, 48_000]] as const) {
+            const { analyser } = createAnalyser(1024, () => 0.25, reported);
+            runtimes.length = 0;
+            const app = mount(playing(firstTrack.key, 200, analyser));
+            const push = vi.spyOn(liveRuntime(), 'pushAudioFrame');
+            vi.advanceTimersByTime(192);
+            expect(push.mock.calls.map(([, sampleRate]) => sampleRate)).toEqual([expected, expected, expected]);
+            app.unmount();
+        }
+    });
+
     it('writes an analyser failure to the flight recorder as a frozen copy and keeps ticking', () => {
         const failure = new Error('analyser detached');
         failure.name = 'InvalidStateError';
@@ -241,65 +345,115 @@ describe('useFoliaCoreRuntime', () => {
         expect(flightRecords()).toEqual([]);
     });
 
+    /** 在播的一首歌；换歌就是换它的 songKey。 */
+    const playing = (key: string | null, durationSec: number, analyser: AnalyserNode | null = null): UseFoliaCoreRuntimeOptions => baseProps({
+        analyserRef: { current: analyser },
+        playerState: PlayerState.PLAYING,
+        songKey: key,
+        durationSec,
+    });
+
     it('calls a song left before 65% an early exit, and a song left later an ordinary skip', () => {
-        const app = mount(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'a', durationSec: 200 }));
+        const app = mount(playing(track('a').key, 200));
         currentTime.set(20);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'b', durationSec: 180 }));
+        app.render(playing(track('b').key, 180));
         expect(userSignals().at(-1)).toEqual({ skip: 1, earlyExit: 1 });
 
         currentTime.set(150);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'c', durationSec: 240 }));
+        app.render(playing(track('c').key, 240));
         expect(userSignals().at(-1)).toEqual({ skip: 0, earlyExit: 0 });
 
         // 恰好 65% 不算早退。
         currentTime.set(156);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'd', durationSec: 90 }));
+        app.render(playing(track('d').key, 90));
         expect(userSignals()).toEqual([{ skip: 1, earlyExit: 1 }, { skip: 0, earlyExit: 0 }, { skip: 0, earlyExit: 0 }]);
     });
 
     it('measures the position where playback was paused, not where the clock drifted afterwards', () => {
-        const app = mount(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'a', durationSec: 200 }));
+        const app = mount(playing(track('a').key, 200));
         currentTime.set(30);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PAUSED, currentSongId: 'a', durationSec: 200 }));
+        app.render(baseProps({ playerState: PlayerState.PAUSED, songKey: track('a').key, durationSec: 200 }));
         currentTime.set(140);
         vi.advanceTimersByTime(1000);
-        app.render(baseProps({ playerState: PlayerState.PAUSED, currentSongId: 'b', durationSec: 200 }));
+        app.render(baseProps({ playerState: PlayerState.PAUSED, songKey: track('b').key, durationSec: 200 }));
         expect(userSignals()).toEqual([{ idle: 1 }, { skip: 1, earlyExit: 1 }]);
     });
 
+    it('keeps where the song was left when a tick lands after the next song has already reset the clock', () => {
+        const { analyser } = createAnalyser();
+        const next = track('b');
+        const app = mount(playing(track('a').key, 200, analyser));
+        currentTime.set(150);
+        vi.advanceTimersByTime(64);
+
+        // 切歌的同步段跑完、React 还没提交：store 里已是下一首，钟面归零。夹在中间的这一拍读到的是新歌的 0，
+        // 不是上一首的离开位置——播到 150 秒自然切歌不能因此被记成早退。
+        app.landSongInStore(baseProps({ analyserRef: { current: analyser }, playerState: PlayerState.IDLE, songKey: next.key, durationSec: 0 }));
+        vi.advanceTimersByTime(64);
+
+        app.render(playing(next.key, 180, analyser));
+        expect(userSignals()).toEqual([{ skip: 0, earlyExit: 0 }]);
+    });
+
     it('takes a seek as the new position of the song being left', () => {
-        const app = mount(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'a', durationSec: 200 }));
+        const app = mount(playing(track('a').key, 200));
         currentTime.set(5);
         vi.advanceTimersByTime(64);
         app.handle().recordSeek(5, 170);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'b', durationSec: 200 }));
+        app.render(playing(track('b').key, 200));
         expect(userSignals()).toEqual([{ seek: 1 }, { skip: 0, earlyExit: 0 }]);
     });
 
     it('never calls a song of ten seconds or less, or of unknown length, an early exit', () => {
-        const app = mount(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'short', durationSec: 10 }));
-        currentTime.set(1);
-        vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'unknown-length', durationSec: 0 }));
-        expect(userSignals()).toEqual([{ skip: 0, earlyExit: 0 }]);
+        // 0、NaN（刚换源，时长还没到）、Infinity（直播流）：三种“不知道多长”和十秒以内一样不判早退。
+        const lengths = [['ten-seconds', 10], ['zero-length', 0], ['unknown-length', Number.NaN], ['live', Number.POSITIVE_INFINITY]] as const;
+        const app = mount(playing(track(lengths[0][0]).key, lengths[0][1]));
+        const notEarly = { skip: 0, earlyExit: 0 };
+        for (const [id, durationSec] of lengths.slice(1)) {
+            // 每一首都只听了 2 秒就换歌。
+            currentTime.set(2);
+            vi.advanceTimersByTime(64);
+            app.render(playing(track(id).key, durationSec));
+            expect(userSignals().at(-1)).toEqual(notEarly);
+        }
         currentTime.set(2);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'next', durationSec: 300 }));
-        expect(userSignals()).toEqual([{ skip: 0, earlyExit: 0 }, { skip: 0, earlyExit: 0 }]);
+        app.render(playing(track('final').key, 300));
+        expect(userSignals()).toEqual([notEarly, notEarly, notEarly, notEarly]);
     });
 
     it('compares nothing on the first song, and nothing when the same song is refreshed', () => {
-        const app = mount(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'a', durationSec: 200 }));
+        const same = track('a').key;
+        const app = mount(playing(same, 200));
         currentTime.set(2);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'a', durationSec: 201 }));
+        app.render(playing(same, 201));
         expect(userSignals()).toEqual([]);
-        // 队列走空（currentSongId 归 null）同样算离开这首歌。
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: null, durationSec: 201 }));
+        // 队列走空（songKey 归 null）同样算离开这首歌。
+        app.render(playing(null, 201));
+        expect(userSignals()).toEqual([{ skip: 1, earlyExit: 1 }]);
+    });
+
+    it('tells two songs that share an id but not a source apart', () => {
+        const online = {
+            id: 'song-a',
+            name: 'song-a',
+            providerId: 'netease',
+            sourceRef: { kind: 'online', providerId: 'netease', mediaId: 'song-a' },
+        } as unknown as SongResult;
+        songs.set(getPlaybackSongKey(online), online);
+        expect(online.id).toBe(songs.get(firstTrack.key)!.id);
+        expect(getPlaybackSongKey(online)).not.toBe(firstTrack.key);
+
+        const app = mount(playing(firstTrack.key, 200));
+        currentTime.set(20);
+        vi.advanceTimersByTime(64);
+        // 本地版换成在线版：id 没变，歌变了。
+        app.render(playing(getPlaybackSongKey(online), 200));
         expect(userSignals()).toEqual([{ skip: 1, earlyExit: 1 }]);
     });
 
@@ -317,14 +471,66 @@ describe('useFoliaCoreRuntime', () => {
         expect(userSignals()).toHaveLength(3);
     });
 
-    it('reports idle exactly when playback leaves the playing state', () => {
+    it('ignores a non-finite volume instead of throwing, and keeps measuring from the last real one', () => {
+        const app = mount(baseProps({ effectiveVolume: Number.NaN }));
+        // NaN / Infinity 不进观测器：运行时核对非有限信号 Fail-Fast，而根树上没有 ErrorBoundary。
+        expect(() => app.render(baseProps({ effectiveVolume: Number.NaN }))).not.toThrow();
+        expect(() => app.render(baseProps({ effectiveVolume: Number.POSITIVE_INFINITY }))).not.toThrow();
+        expect(() => app.render(baseProps({ effectiveVolume: Number.NEGATIVE_INFINITY }))).not.toThrow();
+        expect(userSignals()).toEqual([]);
+        expect(app.handle().getDebugSnapshot().lastError).toBeNull();
+
+        // 第一个合法音量只记基线，之后的音量变化照常成斜率。
+        app.render(baseProps({ effectiveVolume: 0.6 }));
+        app.render(baseProps({ effectiveVolume: 0.8 }));
+        expect(userSignals()).toEqual([{ volumeSlope: expect.closeTo(0.4, 10) }]);
+
+        // 合法值之后的非法值同样不污染基线：0.8 → NaN → 0.9 仍从 0.8 起算。
+        app.render(baseProps({ effectiveVolume: Number.NaN }));
+        app.render(baseProps({ effectiveVolume: 0.9 }));
+        expect(userSignals().at(-1)).toMatchObject({ volumeSlope: expect.closeTo(0.2, 10) });
+        expect(userSignals()).toHaveLength(2);
+        expect(app.handle().getDebugSnapshot().lastError).toBeNull();
+    });
+
+    it('reports idle as a level: raised on leaving the playing state, cleared on entering it', () => {
         const app = mount(baseProps({ playerState: PlayerState.PAUSED }));
         app.render(baseProps({ playerState: PlayerState.IDLE }));
         app.render(baseProps({ playerState: PlayerState.PLAYING }));
-        expect(userSignals()).toEqual([]);
+        expect(userSignals()).toEqual([{ idle: 0 }]);
         app.render(baseProps({ playerState: PlayerState.PAUSED }));
         app.render(baseProps({ playerState: PlayerState.IDLE }));
+        expect(userSignals()).toEqual([{ idle: 0 }, { idle: 1 }]);
+
+        // 一挂载就在播，不算“进入”播放态：那条 idle 本来就是 0。
+        app.unmount();
+        const fromPlay = mount(baseProps({ playerState: PlayerState.PLAYING }));
+        expect(userSignals()).toEqual([]);
+        fromPlay.render(baseProps({ playerState: PlayerState.PAUSED }));
         expect(userSignals()).toEqual([{ idle: 1 }]);
+    });
+
+    it('lets the energy of the new song take the state back after a song change, instead of parking it on idle', () => {
+        const loud = createLoudAnalyser();
+        const next = track('b');
+        const app = mount(playing(track('a').key, 200, loud.analyser));
+        // 人不在播放页：歌词不在焦点上，状态只由音频和播放态决定。
+        app.handle().recordLyricFocus(false);
+        vi.advanceTimersByTime(64 * 30);
+        expect(stateName()).toBe('HighEnergy');
+
+        // 第 20 秒就切歌：上一首算早退。主链先落 IDLE 再回 PLAYING，两次提交之间没有音频帧。
+        currentTime.set(20);
+        vi.advanceTimersByTime(64);
+        app.landSongInStore(baseProps({ analyserRef: { current: loud.analyser }, playerState: PlayerState.IDLE, songKey: next.key, durationSec: 0 }));
+        app.render(baseProps({ analyserRef: { current: loud.analyser }, playerState: PlayerState.IDLE, songKey: next.key, durationSec: 0 }));
+        app.render(playing(next.key, 180, loud.analyser));
+        expect(userSignals().slice(-3)).toEqual([{ skip: 1, earlyExit: 1 }, { idle: 1 }, { idle: 0 }]);
+
+        // 新歌响起来：同类音频帧继续喂，状态回到能量主导，不卡在 AmbientIdle（空闲）也不卡在 ActiveExploring（上一首的早退）。
+        vi.advanceTimersByTime(64 * 30);
+        expect(stateName()).toBe('HighEnergy');
+        expect(debugHandle()!.snapshot().controls.every(control => Number.isFinite(control))).toBe(true);
     });
 
     it('reports a seek with a normalized magnitude and writes a bare-numbers record beside it', () => {
@@ -454,8 +660,8 @@ describe('useFoliaCoreRuntime', () => {
         app.render(baseProps({ playerState: PlayerState.PLAYING }));
         currentTime.set(4);
         vi.advanceTimersByTime(64);
-        app.render(baseProps({ playerState: PlayerState.PLAYING, currentSongId: 'b' }));
-        expect(userSignals()).toEqual([{ lyricFocus: 1 }, { skip: 1, earlyExit: 1 }]);
+        app.render(baseProps({ playerState: PlayerState.PLAYING, songKey: track('b').key }));
+        expect(userSignals()).toEqual([{ lyricFocus: 1 }, { idle: 0 }, { skip: 1, earlyExit: 1 }]);
         app.unmount();
         expect(debugHandle()).toBeUndefined();
     });
@@ -748,36 +954,41 @@ describe('createBlendCancelController', () => {
         expect(onSeek).toHaveBeenCalledTimes(1);
         expect(onSeek).toHaveBeenCalledWith(12, 48);
 
-        // 没有挂起的淡出就不再碰播放状态；已经在播就不重按播放；负数进度原样下发（与抽离前逐字一致，
-        // 清洗留给诊断回调），上报的也是调用方给的原始值。
+        // 没有挂起的淡出就不再碰播放状态；已经在播就不重按播放；负数进度原样下发（清洗留给诊断回调），
+        // 上报的也是调用方给的原始值。
         external.cancelPendingPause.mockReturnValue(false);
         audio.state.paused = false;
         controller.seekMainAudio(-3);
         expect(actions.setPlayerState).toHaveBeenCalledTimes(2);
         expect(audio.play).toHaveBeenCalledTimes(1);
         expect(audio.currentTime).toBe(-3);
+        expect(onSeek).toHaveBeenCalledTimes(2);
         expect(onSeek).toHaveBeenLastCalledWith(12, -3);
     });
 
-    it('lets a seek ride the cancelled blend, or start an external song that has nothing loaded', () => {
+    it('reports a seek exactly once on each of the other two routes: the cancelled blend, a not-yet-loaded external song', () => {
+        // deck 那条路由的次数由上一条用例钉着；这两条各自只报一次，且报的都是调用方给的原始值。
         const tail = makeTail();
         const audio = makeTail('blob:main');
-        const onSeek = vi.fn<(fromSec: number, toSec: number) => void>();
         const blend = makeDeps({ automix: makeAutomix({ audible: true, element: tail }).automix, audioRef: { current: audio } });
+        const onBlend = vi.fn<(fromSec: number, toSec: number) => void>();
         currentTime.set(3);
-        createBlendCancelController({ ...blend.deps, onSeek }).seekMainAudio(48);
+        createBlendCancelController({ ...blend.deps, onSeek: onBlend }).seekMainAudio(48);
         expect(tail.currentTime).toBe(48);
         expect(audio.currentTime).toBe(0);
-        expect(onSeek).toHaveBeenLastCalledWith(3, 48);
+        expect(onBlend).toHaveBeenCalledTimes(1);
+        expect(onBlend).toHaveBeenCalledWith(3, 48);
         expect(blend.spies.publishStagePlayerPlaybackUpdate).not.toHaveBeenCalled();
 
         currentTime.set(3);
         external.seekExternalSongIfNotLoaded.mockReturnValue(true);
-        const externalDeps = makeDeps({ audioRef: { current: audio }, onSeek });
-        createBlendCancelController(externalDeps.deps).seekMainAudio(48);
+        const externalDeps = makeDeps({ audioRef: { current: audio } });
+        const onExternal = vi.fn<(fromSec: number, toSec: number) => void>();
+        createBlendCancelController({ ...externalDeps.deps, onSeek: onExternal }).seekMainAudio(48);
         expect(external.seekExternalSongIfNotLoaded).toHaveBeenCalledWith(48, externalDeps.spies.playSong);
         expect(audio.currentTime).toBe(0);
-        expect(onSeek).toHaveBeenLastCalledWith(3, 48);
+        expect(onExternal).toHaveBeenCalledTimes(1);
+        expect(onExternal).toHaveBeenCalledWith(3, 48);
         expect(externalDeps.spies.publishStagePlayerPlaybackUpdate).not.toHaveBeenCalled();
     });
 
@@ -882,6 +1093,18 @@ const readBlendCancelDeps = async (): Promise<string> => {
     return source.slice(start, end);
 };
 
+/** `head` 起那次调用的原文：从 head 到与它左括号配平的右括号（实参里的注释与括号都原样留着）。 */
+const readCall = (source: string, head: string): string => {
+    const start = source.indexOf(head);
+    expect(start, head).toBeGreaterThanOrEqual(0);
+    let depth = 0;
+    for (let index = source.indexOf('(', start); index < source.length; index += 1) {
+        if (source[index] === '(') depth += 1;
+        else if (source[index] === ')' && (depth -= 1) === 0) return source.slice(start, index + 1);
+    }
+    throw new Error(`${head} is never closed`);
+};
+
 describe('what App.tsx hands the controller and the runtime', () => {
     it('keeps the two registered steps in App.tsx, once each, and hands both to the controller', async () => {
         const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
@@ -903,6 +1126,37 @@ describe('what App.tsx hands the controller and the runtime', () => {
         expect(source).toContain('const handleMonetLyricLineSeek = blendCancelController.handleMonetLyricLineSeek;');
         expect(source).toContain('foliaCoreRuntime.recordLyricFocus(currentView === \'player\')');
         expect(source).toContain('foliaCore: foliaCoreRuntime.getDebugSnapshot()');
+    });
+
+    it('hands the blend-cancel controller the deps of every render: setDeps is the statement right after the controller is built', async () => {
+        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        const built = 'const [blendCancelController] = useState(() => createBlendCancelController(blendCancelDeps));';
+        const at = source.indexOf(built);
+        expect(at).toBeGreaterThanOrEqual(0);
+        // 组件体这一层的缩进（4 空格），紧跟在建控制器之后：不在 effect 或回调里，每次渲染都跑到。
+        expect(source.slice(at + built.length, at + built.length * 2)).toMatch(/^\n {4}blendCancelController\.setDeps\(blendCancelDeps\);\n/);
+        expect(source.match(/\bsetDeps\(/g)).toEqual(['setDeps(']);
+    });
+
+    it('feeds the runtime the live song key, length and volume, and builds it before either playback bridge', async () => {
+        const source = await readFile(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+        // 歌键带来源（跨源的同 id 是两首歌）；时长与音量是 store 里和静音之后的实时值，不是过渡期间按住的画面。
+        expect(readCall(source, 'useFoliaCoreRuntime({')).toBe(`useFoliaCoreRuntime({
+        analyserRef,
+        playerState,
+        songKey: currentSong ? getPlaybackSongKey(currentSong) : null,
+        durationSec: duration,
+        effectiveVolume: getTargetPlaybackVolume(),
+    })`);
+
+        // 两条播放桥建的时候就要拿到它的上报回调，所以它先建。
+        const runtimeAt = source.indexOf('useFoliaCoreRuntime({');
+        expect(source.indexOf('= useElectronPlaybackBridge({')).toBeGreaterThan(runtimeAt);
+        expect(source.indexOf('= usePlaybackInteractionBridge({')).toBeGreaterThan(runtimeAt);
+        // seek 的三条旁路（主进度、远控、方向键）接到同一个上报上。
+        expect(await readBlendCancelDeps()).toMatch(/onSeek:\s*foliaCoreRuntime\.recordSeek,/);
+        expect(readCall(source, '= useElectronPlaybackBridge({')).toContain('onRemoteSeek: foliaCoreRuntime.recordSeek,');
+        expect(readCall(source, '= usePlaybackInteractionBridge({')).toContain('onSeek: foliaCoreRuntime.recordSeek,');
     });
 });
 

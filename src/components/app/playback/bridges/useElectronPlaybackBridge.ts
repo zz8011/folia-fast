@@ -91,6 +91,12 @@ type UseElectronPlaybackBridgeOptions = {
      * (and the ordinary seek runs) when no blend is in flight.
      */
     onRemoteTransitionSeek?: (time: number) => boolean;
+    /**
+     * Reports each seek the remote lands, from its bar and from the Stage player alike, the way the
+     * window's bar reports its own: fromSec is the position before the seek, toSec where it lands.
+     * Diagnostics only - the runtime's seek level, and the position a later song change is measured from.
+     */
+    onRemoteSeek?: (fromSec: number, toSec: number) => void;
     /** Publishes the audible transition cue for either AutoMix or Crossfade mode. */
     publishTrackTransition: boolean;
     /** Filters out settings previews and cues emitted outside a live deck transition. */
@@ -131,6 +137,7 @@ export const useElectronPlaybackBridge = ({
     onExternalPlayRequest,
     onRemoteCycleLoopMode,
     onRemoteTransitionSeek,
+    onRemoteSeek,
     publishTrackTransition,
     isTrackTransitionAudible,
     isLiked,
@@ -685,6 +692,7 @@ export const useElectronPlaybackBridge = ({
                     return;
                 }
 
+                const fromSec = currentTime.get();
                 const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : getObservedMedia(audioElement)?.duration;
                 const upperBound = typeof safeDuration === 'number' && Number.isFinite(safeDuration) && safeDuration > 0
                     ? safeDuration
@@ -706,6 +714,7 @@ export const useElectronPlaybackBridge = ({
                     syncStageLyricsClock?.(nextTime, duration, taskbarPlayerStateRef.current);
                 }
                 currentTime.set(nextTime);
+                onRemoteSeek?.(fromSec, nextTime);
                 void window.electron?.publishRemoteControlSnapshot(buildRemoteSnapshot());
                 publishDiscordPresenceSnapshot();
                 void publishStagePlayerPlaybackUpdate();
@@ -721,7 +730,7 @@ export const useElectronPlaybackBridge = ({
 
         return window.electron.onRemoteControlCommand(runCommand);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activePlaybackContext, audioRef, canLikeCurrentSong, currentTime, duration, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef, onRemoteCycleLoopMode, onRemoteExportCommand, onRemotePlayerChromeVisibilityModeCycle, onRemotePlayerChromeVisibilityModeSet, onRemoteTransitionSeek, setShowTransparentWindowBorder, syncStageLyricsClock, taskbarHasTrackRef, taskbarPlayerStateRef, onLike]);
+    }, [activePlaybackContext, audioRef, canLikeCurrentSong, currentTime, duration, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef, onRemoteCycleLoopMode, onRemoteExportCommand, onRemotePlayerChromeVisibilityModeCycle, onRemotePlayerChromeVisibilityModeSet, onRemoteSeek, onRemoteTransitionSeek, setShowTransparentWindowBorder, syncStageLyricsClock, taskbarHasTrackRef, taskbarPlayerStateRef, onLike]);
 
     useEffect(() => {
         if (!window.electron?.onStagePlayerControlRequest) {
@@ -765,6 +774,7 @@ export const useElectronPlaybackBridge = ({
                 }
 
                 if (request.action === 'seek') {
+                    const fromSec = currentTime.get();
                     const nextTime = Math.max(0, (request.positionMs ?? 0) / 1000);
                     // Same order as the remote's own seek above: mid-blend `audioRef` names the
                     // INCOMING deck, silent and holding a different track, so moving it moves
@@ -782,6 +792,7 @@ export const useElectronPlaybackBridge = ({
                         syncStageLyricsClock?.(nextTime, duration, taskbarPlayerStateRef.current);
                     }
                     currentTime.set(nextTime);
+                    onRemoteSeek?.(fromSec, nextTime);
                     void publishStagePlayerPlaybackUpdate()
                         .then(() => complete(request.requestId, true))
                         .catch(error => complete(request.requestId, false, error));
@@ -794,7 +805,7 @@ export const useElectronPlaybackBridge = ({
             }
         });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activePlaybackContext, audioRef, currentTime, duration, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef, onRemoteTransitionSeek, syncStageLyricsClock, taskbarHasTrackRef, taskbarPlayerStateRef]);
+    }, [activePlaybackContext, audioRef, currentTime, duration, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef, onRemoteSeek, onRemoteTransitionSeek, syncStageLyricsClock, taskbarHasTrackRef, taskbarPlayerStateRef]);
 
     useEffect(() => {
         if (!window.electron?.onStageExternalPlayRequest || !onExternalPlayRequest) {

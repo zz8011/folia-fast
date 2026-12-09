@@ -1,6 +1,3 @@
-// src/components/app/navigation/useAppWindowActions.ts
-// 抽离自 App.tsx 的窗口控制与播放页面板导航：全屏/遥控窗口/置顶的 electron 窗口命令、休眠计时器兜底，
-// 以及播放页点专辑/艺人转到的目录集合。setStatusMessage 是稳定模块函数，t 直接在本 hook 里取。
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Album, Artist, SongResult, UnifiedSong } from '../../../types';
@@ -10,6 +7,8 @@ import type {
     CollectionNavigationOrigin,
     GridViewCollectionDescriptor,
 } from '../../../library/core/collection/collection.contract';
+// src/components/app/navigation/useAppWindowActions.ts
+// 窗口控制与播放页面板导航：全屏/遥控窗口/置顶的 electron 窗口命令、休眠计时器兜底，以及播放页点专辑/艺人转到的目录集合。setStatusMessage 是稳定模块函数，t 直接在本 hook 里取。
 
 /** 置顶开关在 electron 桥上的两个方法；按可缺失读取，桥只实现一半时不调用。 */
 type AlwaysOnTopBridge = {

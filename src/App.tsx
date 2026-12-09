@@ -153,7 +153,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { clampMediaVolume, toSafeRemoteUrl } from './utils/appPlaybackHelpers';
 import { shownLoopMode } from './utils/loopMode';
 import { hasLoopedToStart } from './services/playedTrackCache';
-import { getOnlineProviderIdForSong, isLocalPlaybackSong, isNavidromePlaybackSong, isStagePlaybackSong } from './utils/appPlaybackGuards';
+import { getOnlineProviderIdForSong, getPlaybackSongKey, isLocalPlaybackSong, isNavidromePlaybackSong, isStagePlaybackSong } from './utils/appPlaybackGuards';
 import { writeLyricOffset } from './utils/lyrics/lyricOffsetMemory';
 import { FALLBACK_AI_DUAL_THEME } from './services/themeSanitizer';
 import { BASE_DUAL_THEME, DAYLIGHT_THEME, DEFAULT_THEME } from './services/baseThemes';
@@ -1457,6 +1457,20 @@ export default function App() {
     // Stable for the remote-command listener's deps; the cycle skips loop-all in Personal FM.
     const cycleLoopModeFromRemote = useCallback(() => handleToggleLoopMode(isFmMode), [handleToggleLoopMode, isFmMode]);
 
+    // 真实播放主链接线：64ms 音频帧 + 交互事件 + 只读诊断句柄（window.__foliaCoreDebug）。
+    // 建在两条播放桥之前：远控与方向键的 seek 都要向它上报。
+    const foliaCoreRuntime = useFoliaCoreRuntime({
+        analyserRef,
+        playerState,
+        songKey: currentSong ? getPlaybackSongKey(currentSong) : null,
+        durationSec: duration,
+        effectiveVolume: getTargetPlaybackVolume(),
+    });
+    // 歌词聚焦：播放页（歌词页）即歌词聚焦态，其余页面视为离开歌词。
+    useEffect(() => {
+        foliaCoreRuntime.recordLyricFocus(currentView === 'player');
+    }, [currentView, foliaCoreRuntime]);
+
     const {
         publishStagePlayerPlaybackUpdate,
     } = useElectronPlaybackBridge({
@@ -1488,6 +1502,8 @@ export default function App() {
         onExternalPlayRequest: handleStageExternalPlayRequest,
         onRemoteCycleLoopMode: cycleLoopModeFromRemote,
         onRemoteTransitionSeek: seekDuringTransition,
+        // The remote's two seek paths report to the runtime, as the window's progress bar does.
+        onRemoteSeek: foliaCoreRuntime.recordSeek,
         publishTrackTransition: automixEnabled,
         isTrackTransitionAudible: automix.isTransitionAudible,
         // Keyed on the displayed track, so the like state matches the song the remote is showing
@@ -1536,6 +1552,8 @@ export default function App() {
         // The arrow keys check for a blend first, the way the bar and the remote do, rather than
         // writing to the active deck - which mid-blend is not the deck the listener is watching.
         seekDuringTransition,
+        // Every route the arrow keys take reports the seek to the runtime, as the bar and the remote do.
+        onSeek: foliaCoreRuntime.recordSeek,
         stageLyricsClockRef,
         cyclePlayerChromeVisibilityMode,
         handleNextTrack,
@@ -1824,19 +1842,6 @@ export default function App() {
         return BASE_DUAL_THEME;
     }, [bgMode, customTheme, aiTheme]);
 
-    // 真实播放主链接线：64ms 音频帧 + 交互事件 + 只读诊断句柄（window.__foliaCoreDebug）。
-    const foliaCoreRuntime = useFoliaCoreRuntime({
-        analyserRef,
-        playerState,
-        currentSongId: currentSong?.id ?? null,
-        durationSec: duration,
-        effectiveVolume: getTargetPlaybackVolume(),
-    });
-    // 歌词聚焦：播放页（歌词页）即歌词聚焦态，其余页面视为离开歌词。
-    useEffect(() => {
-        foliaCoreRuntime.recordLyricFocus(currentView === 'player');
-    }, [currentView, foliaCoreRuntime]);
-
     // Built while the overlay is open even outside dev, because the packaged desktop build has no
     // console of its own and this overlay is the only way to read one. Still gated rather than
     // unconditional: nothing here is worth computing on every render of a session nobody is
@@ -1889,10 +1894,9 @@ export default function App() {
     // Loads icu-folia, the default word segmenter, once a word-based mode shows Chinese or Japanese.
     useIcuFoliaSegmentation(visualizerMode);
     /**
-     * Cancels a blend back onto the track the listener is hearing, the two ref-held mid-blend controls,
-     * the main audio seek and the lyric-line seek - extracted to createBlendCancelController. The
-     * returned callbacks are stable and read a live deps snapshot refreshed every render (the same way
-     * the refs were re-written here before).
+     * The two ref-held mid-blend controls, the main audio seek and the lyric-line seek, all read a
+     * live deps snapshot: the controller is created once, and `setDeps` hands it this render's values
+     * every render, so the callbacks it returns stay stable.
      */
     const blendCancelDeps = {
         automix,

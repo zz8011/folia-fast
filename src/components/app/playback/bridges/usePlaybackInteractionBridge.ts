@@ -67,6 +67,12 @@ type UsePlaybackInteractionBridgeParams = {
      * resumes a paused deck; an arrow key on a paused track has always left it paused.
      */
     seekDuringTransition?: (time: number) => boolean;
+    /**
+     * Reports each seek the arrow keys land, the way the progress bar reports its own: fromSec is the
+     * on-screen position before the key, toSec where it lands. Diagnostics only - the runtime's seek
+     * level, and the position a later song change is measured from.
+     */
+    onSeek?: (fromSec: number, toSec: number) => void;
     stageLyricsClockRef: React.MutableRefObject<{
         startTimeSec: number;
         endTimeSec: number;
@@ -89,6 +95,7 @@ export function usePlaybackInteractionBridge({
     audioRef,
     isTransitionAudible,
     seekDuringTransition,
+    onSeek,
     stageLyricsClockRef,
     cyclePlayerChromeVisibilityMode,
     handleNextTrack,
@@ -316,17 +323,24 @@ export function usePlaybackInteractionBridge({
                         return;
                     }
 
-                    if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
-                        const nextTime = Math.max(stageLyricsClockRef.current.startTimeSec, currentTime.get() - 5);
-                        syncStageLyricsClock(nextTime, duration, playerState, stageLyricsClockRef.current.startTimeSec);
-                        currentTime.set(nextTime);
-                    } else {
-                        // Off the motion value, not the element: during a blend that value is driven
-                        // by the deck on screen, which is the track this key is meant to move.
-                        const nextTime = Math.max(0, currentTime.get() - 5);
-                        if (!seekExternalPlayback(nextTime) && !seekHifiRoute(nextTime) && !seekDuringTransition?.(nextTime) && audioRef.current) {
-                            audioRef.current.currentTime = nextTime;
+                    {
+                        const fromSec = currentTime.get();
+                        let nextTime: number;
+                        if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
+                            nextTime = Math.max(stageLyricsClockRef.current.startTimeSec, fromSec - 5);
+                            syncStageLyricsClock(nextTime, duration, playerState, stageLyricsClockRef.current.startTimeSec);
+                            currentTime.set(nextTime);
+                        } else {
+                            // Off the motion value, not the element: during a blend that value is driven
+                            // by the deck on screen, which is the track this key is meant to move.
+                            nextTime = Math.max(0, fromSec - 5);
+                            if (!seekExternalPlayback(nextTime) && !seekHifiRoute(nextTime) && !seekDuringTransition?.(nextTime) && audioRef.current) {
+                                audioRef.current.currentTime = nextTime;
+                            }
                         }
+                        // One report for every route above. fromSec was read first: several of them
+                        // rewrite currentTime, and the report wants where the key found the track.
+                        onSeek?.(fromSec, nextTime);
                     }
                     break;
                 case 'ArrowRight':
@@ -351,18 +365,23 @@ export function usePlaybackInteractionBridge({
                         return;
                     }
 
-                    if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
-                        const nextTime = Math.min(duration, currentTime.get() + 5);
-                        syncStageLyricsClock(nextTime, duration, playerState, stageLyricsClockRef.current.startTimeSec);
-                        currentTime.set(nextTime);
-                    } else {
-                        // `duration` rather than the element's own, for the same reason: mid-blend
-                        // the element holds the ARRIVING track's length, and clamping this track's
-                        // position against it lands past its end.
-                        const nextTime = Math.min(duration || 0, currentTime.get() + 5);
-                        if (!seekExternalPlayback(nextTime) && !seekHifiRoute(nextTime) && !seekDuringTransition?.(nextTime) && audioRef.current) {
-                            audioRef.current.currentTime = nextTime;
+                    {
+                        const fromSec = currentTime.get();
+                        let nextTime: number;
+                        if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
+                            nextTime = Math.min(duration, fromSec + 5);
+                            syncStageLyricsClock(nextTime, duration, playerState, stageLyricsClockRef.current.startTimeSec);
+                            currentTime.set(nextTime);
+                        } else {
+                            // `duration` rather than the element's own, for the same reason: mid-blend
+                            // the element holds the ARRIVING track's length, and clamping this track's
+                            // position against it lands past its end.
+                            nextTime = Math.min(duration || 0, fromSec + 5);
+                            if (!seekExternalPlayback(nextTime) && !seekHifiRoute(nextTime) && !seekDuringTransition?.(nextTime) && audioRef.current) {
+                                audioRef.current.currentTime = nextTime;
+                            }
                         }
+                        onSeek?.(fromSec, nextTime);
                     }
                     break;
                 case 'KeyH':
@@ -395,6 +414,7 @@ export function usePlaybackInteractionBridge({
         isNowPlayingStageActive,
         isPanelOpen,
         navigateBackFromPlayer,
+        onSeek,
         pausePlayback,
         playerState,
         resumePlayback,
