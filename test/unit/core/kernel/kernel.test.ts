@@ -1,0 +1,373 @@
+// 内核事故拦截测试：原型污染、零文档纠错、凌晨三点日志、契约并发观测与零三方依赖守卫。
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+    CANONICAL_ERROR_TABLE,
+    CONTRACT_VERSION,
+    FoliaContractError,
+    FORBIDDEN_KEYS,
+    SAFETY_ANNOTATIONS,
+    assertFiniteRange,
+    assertIntRange,
+    assertMonotonicNonDecreasing,
+    assertNonEmptyString,
+    assertOneOf,
+    checkSafeKeys,
+    createContractRegistry,
+    createFlightRecorder,
+    createTraceId,
+    isPlainObject,
+    isUnsafeKey,
+    levenshtein,
+    redactSensitiveText,
+    safeJsonParse,
+    suggestField,
+    toFoliaError,
+} from '../../../../src/core/kernel/index.ts';
+
+function capture(run: () => unknown): FoliaContractError {
+    try {
+        run();
+    } catch (error) {
+        expect(error).toBeInstanceOf(FoliaContractError);
+        return error as FoliaContractError;
+    }
+    throw new Error('expected a FoliaContractError to be thrown');
+}
+
+async function captureAsync(promise: Promise<unknown>): Promise<FoliaContractError> {
+    try {
+        await promise;
+    } catch (error) {
+        expect(error).toBeInstanceOf(FoliaContractError);
+        return error as FoliaContractError;
+    }
+    throw new Error('expected a FoliaContractError rejection');
+}
+
+function nestJson(levels: number): string {
+    let document = '0';
+    for (let index = 0; index < levels; index += 1) document = `{"a":${document}}`;
+    return document;
+}
+
+describe('safety layer: prototype pollution and malformed payloads', () => {
+    it('rejects __proto__ and constructor/prototype chains without polluting Object.prototype', () => {
+        const protoPayload = capture(() => safeJsonParse('{"__proto__":{"polluted":true}}'));
+        expect(protoPayload.code).toBe('PROTOTYPE_POLLUTION');
+        expect(protoPayload.path).toBe('/__proto__');
+
+        const constructorPayload = capture(() => safeJsonParse('{"constructor":{"prototype":{"x":1}}}'));
+        expect(constructorPayload.code).toBe('PROTOTYPE_POLLUTION');
+        expect(constructorPayload.path).toBe('/constructor');
+
+        expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+        expect(FORBIDDEN_KEYS.has('__proto__')).toBe(true);
+        expect(isUnsafeKey('prototype')).toBe(true);
+        expect(isUnsafeKey('safe_key')).toBe(false);
+    });
+
+    it('rejects deep nesting, oversized payloads, truncated JSON and empty input', () => {
+        expect(() => safeJsonParse(nestJson(32))).not.toThrow();
+        const tooDeep = capture(() => safeJsonParse(nestJson(33)));
+        expect(tooDeep.code).toBe('DEPTH_EXCEEDED');
+
+        const oversized = capture(() => safeJsonParse(JSON.stringify({ a: 'x'.repeat(256) }), { maxBytes: 64 }));
+        expect(oversized.code).toBe('PAYLOAD_TOO_LARGE');
+        expect(oversized.expected).toBe('<= 64 bytes');
+
+        const truncated = capture(() => safeJsonParse('{"a":1,'));
+        expect(truncated.code).toBe('PARSE_ERROR');
+        expect(truncated.hint).toContain('truncated');
+
+        const empty = capture(() => safeJsonParse('   '));
+        expect(empty.code).toBe('PARSE_ERROR');
+
+        const wrongType = capture(() => safeJsonParse({ not: 'text' } as unknown));
+        expect(wrongType.code).toBe('INVALID_ARGUMENT');
+    });
+
+    it('detects cycles and non-plain values instead of recursing forever', () => {
+        const cyclic: Record<string, unknown> = {};
+        cyclic.self = cyclic;
+        expect(capture(() => checkSafeKeys(cyclic)).code).toBe('INVALID_SCHEMA');
+        expect(isPlainObject({})).toBe(true);
+        expect(isPlainObject(Object.create(null))).toBe(true);
+        expect(isPlainObject(new Date())).toBe(false);
+        expect(isPlainObject([])).toBe(false);
+    });
+});
+
+describe('fail-fast validators: zero-doc spelling fix and explode-on-violation', () => {
+    it('suggests the closest allowed field for an unknown key', () => {
+        const error = capture(() => checkSafeKeys({ fpss: 60 }, { allowedKeys: ['fps', 'gain'] }));
+        expect(error.code).toBe('INVALID_SCHEMA');
+        expect(error.field).toBe('fpss');
+        expect(error.fixExample).toContain('fps');
+        expect(error.hint).toContain('fps');
+        expect(levenshtein('fpss', 'fps')).toBe(1);
+        expect(suggestField('gainn', ['fps', 'gain'])).toBe('gain');
+        expect(suggestField('zzzz', ['fps', 'gain'])).toBeNull();
+    });
+
+    it('carries field, received, expected and fixExample on range violations', () => {
+        const nanError = capture(() => assertFiniteRange(Number.NaN, 0, 1, { field: 'gain' }));
+        expect(nanError.code).toBe('INVALID_ARGUMENT');
+        expect(nanError.field).toBe('gain');
+        expect(nanError.path).toBe('/gain');
+        expect(nanError.received).toBeNaN();
+        expect(String(nanError.expected)).toContain('[0, 1]');
+        expect(nanError.fixExample).toContain('"gain"');
+
+        const infinityError = capture(() => assertFiniteRange(Number.POSITIVE_INFINITY, 0, 1, { field: 'gain' }));
+        expect(infinityError.received).toBe(Number.POSITIVE_INFINITY);
+
+        const rangeError = capture(() => assertFiniteRange(-1, 0, 1, { field: 'gain' }));
+        expect(rangeError.received).toBe(-1);
+        expect(rangeError.hint).toContain('out-of-range');
+    });
+
+    it('validates integers, strings, enums and monotonic sequences with precise paths', () => {
+        expect(capture(() => assertIntRange(1.5, 0, 10, { field: 'fps' })).code).toBe('INVALID_ARGUMENT');
+        expect(capture(() => assertNonEmptyString('   ', 32, { field: 'title' })).code).toBe('INVALID_ARGUMENT');
+        expect(capture(() => assertNonEmptyString('x'.repeat(33), 32, { field: 'title' })).code).toBe('INVALID_ARGUMENT');
+        const enumError = capture(() => assertOneOf('quik', ['quick', 'slow'], { field: 'mode' }));
+        expect(enumError.hint).toContain('quick');
+        const orderError = capture(() => assertMonotonicNonDecreasing([0, 5, 3], { field: 'timeline' }));
+        expect(orderError.path).toBe('/timeline/2');
+        expect(orderError.received).toBe(3);
+        expect(orderError.expected).toBe('>= 5');
+        expect(() => assertMonotonicNonDecreasing([0, 0, 5], { field: 'timeline' })).not.toThrow();
+    });
+
+    it('renders the canonical table immutably with all twelve codes', () => {
+        expect(Object.isFrozen(CANONICAL_ERROR_TABLE)).toBe(true);
+        expect(Object.keys(CANONICAL_ERROR_TABLE)).toHaveLength(12);
+        expect(CANONICAL_ERROR_TABLE.INVALID_ARGUMENT).toMatchObject({ code: 'INVALID_ARGUMENT', httpStatus: 400, exitCode: 2 });
+        expect(CANONICAL_ERROR_TABLE.PROTOTYPE_POLLUTION.code).toBe('PROTOTYPE_POLLUTION');
+        expect(CANONICAL_ERROR_TABLE.RESOURCE_DISPOSED.httpStatus).toBe(410);
+        expect(Object.isFrozen(CANONICAL_ERROR_TABLE.TIMEOUT)).toBe(true);
+    });
+
+    it('normalizes raw errors and non-error throws deterministically', () => {
+        const fromError = toFoliaError(new Error('socket closed'));
+        expect(fromError).toBeInstanceOf(FoliaContractError);
+        expect(fromError.code).toBe('INTERNAL_INVARIANT');
+        expect(fromError.cause).toBeInstanceOf(Error);
+
+        const fromString = toFoliaError('boom');
+        expect(fromString.code).toBe('INTERNAL_INVARIANT');
+        expect(fromString.message).toContain('boom');
+
+        const original = new FoliaContractError({ code: 'TIMEOUT' });
+        expect(toFoliaError(original)).toBe(original);
+        expect(toFoliaError(null, { code: 'PARSE_ERROR' }).code).toBe('PARSE_ERROR');
+    });
+});
+
+describe('3am logging: redaction, monotonic clock and bounded ring buffer', () => {
+    it('never leaks bearer tokens or credential pairs into recorded text', () => {
+        expect(redactSensitiveText('Authorization: Bearer secret_token_12345')).not.toContain('secret_token_12345');
+        expect(redactSensitiveText('https://x.test/?token=abc123&x=1')).not.toContain('abc123');
+        expect(redactSensitiveText('cookie=session=deadbeef; path=/')).not.toContain('deadbeef');
+        expect(redactSensitiveText('api_key=sk-live-999')).not.toContain('sk-live-999');
+        expect(redactSensitiveText('x-oss-signature=abcdef123456')).not.toContain('abcdef123456');
+
+        const recorder = createFlightRecorder({ capacity: 8 });
+        recorder.record({ module: 'net', event: 'http.fail', hint: 'Authorization: Bearer secret_token_12345' });
+        expect(JSON.stringify(recorder.dumpRecent())).not.toContain('secret_token_12345');
+        expect(recorder.dumpRecent()[0].hint).toContain('[REDACTED]');
+    });
+
+    it('keeps ts_mono_ms non-decreasing when the injected clock rewinds', () => {
+        const ticks = [1000, 800, 950];
+        let cursor = 0;
+        const recorder = createFlightRecorder({ capacity: 8, clock: () => ticks[Math.min(cursor++, ticks.length - 1)] });
+        recorder.record({ module: 'm', event: 'a' });
+        recorder.record({ module: 'm', event: 'b' });
+        recorder.record({ module: 'm', event: 'c' });
+        const stamps = recorder.dumpRecent().map((entry) => entry.ts_mono_ms);
+        expect(stamps).toEqual([1000, 1000, 1000]);
+        for (let index = 1; index < stamps.length; index += 1) expect(stamps[index]).toBeGreaterThanOrEqual(stamps[index - 1]);
+        expect(recorder.snapshotStats().last_ts_mono_ms).toBe(1000);
+    });
+
+    it('stays bounded across 10,000 writes and dumps only the newest slice', () => {
+        const recorder = createFlightRecorder({ capacity: 64 });
+        for (let index = 0; index < 10000; index += 1) {
+            recorder.record({ module: 'loop', event: `e${index}`, state_before: { index } });
+            expect(recorder.snapshotStats().size).toBeLessThanOrEqual(64);
+        }
+        const stats = recorder.snapshotStats();
+        expect(stats.capacity).toBe(64);
+        expect(stats.size).toBe(64);
+        expect(stats.written).toBe(10000);
+        expect(stats.overwritten).toBe(10000 - 64);
+        expect(recorder.dumpRecent(5).map((entry) => entry.event)).toEqual(['e9995', 'e9996', 'e9997', 'e9998', 'e9999']);
+        expect(recorder.dumpRecent(10000)).toHaveLength(64);
+    });
+
+    it('reconstructs a full state-transition chain by trace_id', () => {
+        const recorder = createFlightRecorder({ capacity: 32 });
+        recorder.record({ trace_id: 'tr-alpha', module: 'player', event: 'start', state_before: { step: 0 } });
+        recorder.record({ trace_id: 'tr-beta', module: 'player', event: 'other', state_before: { step: 9 } });
+        recorder.record({ trace_id: 'tr-alpha', module: 'player', event: 'step', state_before: { step: 0 }, state_after: { step: 1 } });
+        recorder.record({ trace_id: 'tr-alpha', module: 'player', event: 'finish', state_before: { step: 1 }, state_after: { step: 2 } });
+        const chain = recorder.dumpByTrace('tr-alpha');
+        expect(chain.map((entry) => entry.event)).toEqual(['start', 'step', 'finish']);
+        expect(chain.map((entry) => entry.ts_mono_ms)).toEqual([...chain.map((entry) => entry.ts_mono_ms)].sort((a, b) => a - b));
+        expect(chain[1].state_after).toEqual({ step: 1 });
+        expect(recorder.dumpByTrace('tr-missing')).toEqual([]);
+        expect(recorder.dumpByTrace('')).toEqual([]);
+    });
+
+    it('validates recorder configuration and entry shape with structured errors', () => {
+        expect(capture(() => createFlightRecorder({ capacity: 0 })).code).toBe('INVALID_ARGUMENT');
+        expect(capture(() => createFlightRecorder({ capacity: 1.5 })).code).toBe('INVALID_ARGUMENT');
+        const recorder = createFlightRecorder({ capacity: 4 });
+        expect(capture(() => recorder.record({ module: '', event: 'x' })).field).toBe('module');
+        expect(createTraceId()).toMatch(/^[0-9a-f]{16}$/);
+        expect(createTraceId()).not.toBe(createTraceId());
+    });
+});
+
+describe('contract registry: concurrent invokes stay observable, never silent', () => {
+    function buildRegistry() {
+        const recorder = createFlightRecorder({ capacity: 256 });
+        const registry = createContractRegistry();
+        registry.register<{ v: number }, { doubled: number }>({
+            name: 'echo',
+            safety: ['readOnly', 'idempotent'],
+            validate: (input) => {
+                assertIntRange((input as { v: number }).v, 0, 100, { field: 'v' });
+                return input as { v: number };
+            },
+            handler: async (validated) => ({ doubled: validated.v * 2 }),
+        });
+        registry.register({
+            name: 'invalid',
+            safety: ['readOnly'],
+            validate: (input) => {
+                assertFiniteRange((input as { v: number }).v, 0, 1, { field: 'v' });
+                return input;
+            },
+            handler: () => 'unreachable',
+        });
+        registry.register({
+            name: 'failRaw',
+            safety: ['openWorld'],
+            validate: (input) => input,
+            handler: () => {
+                throw new Error('backend exploded');
+            },
+        });
+        registry.register({
+            name: 'throwString',
+            safety: [],
+            validate: (input) => input,
+            handler: () => {
+                throw 'kaboom';
+            },
+        });
+        return { registry, recorder };
+    }
+
+    it('keeps every failure as FoliaContractError and records before/after/err_code', async () => {
+        const { registry, recorder } = buildRegistry();
+        const tasks: Array<Promise<unknown>> = [];
+        for (let index = 0; index < 5; index += 1) tasks.push(registry.invoke('echo', { v: index }, { recorder }));
+        for (let index = 0; index < 5; index += 1) tasks.push(registry.invoke('missingAction', {}, { recorder }));
+        for (let index = 0; index < 5; index += 1) tasks.push(registry.invoke('invalid', { v: -1 }, { recorder }));
+        for (let index = 0; index < 5; index += 1) tasks.push(registry.invoke('failRaw', {}, { recorder }));
+        const settled = await Promise.allSettled(tasks);
+
+        const fulfilled = settled.filter((entry) => entry.status === 'fulfilled');
+        const rejected = settled.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
+        expect(fulfilled).toHaveLength(5);
+        expect(rejected).toHaveLength(15);
+        for (const entry of rejected) expect(entry.reason).toBeInstanceOf(FoliaContractError);
+
+        const codes = rejected.map((entry) => (entry.reason as FoliaContractError).code).sort();
+        expect(codes.filter((code) => code === 'INVALID_ARGUMENT')).toHaveLength(10);
+        expect(codes.filter((code) => code === 'INTERNAL_INVARIANT')).toHaveLength(5);
+
+        const records = recorder.dumpRecent();
+        expect(records).toHaveLength(30);
+        const keys = ['cause', 'err_code', 'event', 'hint', 'module', 'recovery', 'state_after', 'state_before', 'trace_id', 'ts_mono_ms'];
+        for (const entry of records) expect(Object.keys(entry).sort()).toEqual(keys);
+
+        const errorEntries = records.filter((entry) => entry.event === 'invoke_rejected' || entry.event === 'invoke_error');
+        expect(errorEntries).toHaveLength(15);
+        for (const entry of errorEntries) {
+            expect(typeof entry.err_code).toBe('string');
+            expect(entry.state_before).toBeDefined();
+            expect(entry.cause).not.toBeNull();
+        }
+        const okEntries = records.filter((entry) => entry.event === 'invoke_ok');
+        expect(okEntries).toHaveLength(5);
+        for (const entry of okEntries) {
+            expect(entry.err_code).toBeNull();
+            expect(entry.state_after).toEqual({ doubled: (entry.state_before as { v: number }).v * 2 });
+        }
+        expect(recorder.snapshotStats().written).toBe(30);
+    });
+
+    it('suggests action names, preserves structured validation errors and guards registration', async () => {
+        const { registry, recorder } = buildRegistry();
+        const typo = await captureAsync(registry.invoke('echoo', { v: 1 }, { recorder }));
+        expect(typo.code).toBe('INVALID_ARGUMENT');
+        expect(typo.hint).toContain('echo');
+        expect(typo.fixExample).toContain('echo');
+
+        const stringThrow = await captureAsync(registry.invoke('throwString', {}, { recorder }));
+        expect(stringThrow.code).toBe('INTERNAL_INVARIANT');
+        expect(stringThrow.message).toContain('kaboom');
+
+        const structured = new FoliaContractError({ code: 'CAPABILITY_UNSUPPORTED', field: 'codec' });
+        registry.register({
+            name: 'guarded',
+            safety: ['readOnly'],
+            validate: () => {
+                throw structured;
+            },
+            handler: () => 'unreachable',
+        });
+        expect(await captureAsync(registry.invoke('guarded', {}))).toBe(structured);
+
+        expect(capture(() => registry.register({ name: 'echo', safety: [], validate: () => ({}), handler: () => ({}) })).code).toBe('STATE_CONFLICT');
+        expect(capture(() => registry.register({ name: ' spaced ', safety: [], validate: () => ({}), handler: () => ({}) })).code).toBe('INVALID_ARGUMENT');
+        expect(capture(() => registry.register({ name: 'noHandler', safety: ['readOnly'], validate: () => ({}) } as never)).code).toBe('INVALID_ARGUMENT');
+        expect(registry.names()).toContain('echo');
+        expect(registry.has('guarded')).toBe(true);
+    });
+
+    it('blocks prototype-polluted inputs before the handler runs', async () => {
+        const { registry } = buildRegistry();
+        const polluted = JSON.parse('{"__proto__":{"v":1}}') as unknown;
+        const error = await captureAsync(registry.invoke('echo', polluted));
+        expect(error.code).toBe('PROTOTYPE_POLLUTION');
+        expect((Object.prototype as Record<string, unknown>).v).toBeUndefined();
+        expect(CONTRACT_VERSION).toBe('folia-contract/2.0');
+        expect(Object.isFrozen(SAFETY_ANNOTATIONS)).toBe(true);
+        expect(SAFETY_ANNOTATIONS.destructive).toBe('destructive');
+    });
+});
+
+describe('zero third-party dependency guard', () => {
+    const kernelDir = path.resolve(import.meta.dirname, '../../../../src/core/kernel');
+    const files = ['errors.ts', 'schema.ts', 'log.ts', 'contract.ts', 'index.ts'];
+    const specifierPattern = /(?:from\s*|import\s*\(\s*|import\s*)(['"])([^'"]+)\1/g;
+
+    it.each(files)('%s imports only relative .ts modules or node: builtins', (file) => {
+        const source = readFileSync(path.join(kernelDir, file), 'utf8');
+        const specifiers = Array.from(source.matchAll(specifierPattern), (match) => match[2]);
+        for (const specifier of specifiers) {
+            const isRelative = specifier.startsWith('./') || specifier.startsWith('../');
+            expect(isRelative || specifier.startsWith('node:'), `${file} imports ${specifier}`).toBe(true);
+            if (isRelative) expect(specifier.endsWith('.ts'), `${file} must import with .ts suffix: ${specifier}`).toBe(true);
+        }
+        expect(source).not.toMatch(/\brequire\s*\(/);
+        expect(source).not.toMatch(/\bconsole\.(log|info|warn|error|debug)\s*\(/);
+    });
+});
