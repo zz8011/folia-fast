@@ -113,6 +113,15 @@ function glMaxTexture(gl: unknown): number {
     }
     return 8192;
 }
+/** 探测结束后主动释放临时 WebGL2 上下文，避免占用浏览器有限的上下文槽位。 */
+function releaseGl(gl: unknown): void {
+    try {
+        const ext = (gl as { getExtension?: (name: string) => { loseContext?: () => void } | null }).getExtension?.('WEBGL_lose_context');
+        ext?.loseContext?.();
+    } catch {
+        // 上下文已经失效时无需再释放。
+    }
+}
 /** 确定性环境探测：webgpu -> webgl2 -> canvas2d，结果冻结。 */
 export function probeRenderCaps(env?: RenderProbeEnv): Readonly<CapsDescriptor> {
     required(env === undefined || isPlainObject(env), 'caps.probeEnv', 'env', env, '必须是普通对象', 'probeRenderCaps({ gpu: navigator.gpu, createCanvas: () => document.createElement("canvas") })');
@@ -137,7 +146,9 @@ export function probeRenderCaps(env?: RenderProbeEnv): Readonly<CapsDescriptor> 
     };
     const gl = get('webgl2');
     if (gl) {
-        return validateCapsDescriptor({ format: CAPS_FORMAT, selectedBackend: 'webgl2', maxTextureSize: glMaxTexture(gl), supportsCompute: false, supportsInstancing: true, maxDpr: dpr, fallbackReason: 'webgpu-unavailable' });
+        const maxTextureSize = glMaxTexture(gl);
+        releaseGl(gl);
+        return validateCapsDescriptor({ format: CAPS_FORMAT, selectedBackend: 'webgl2', maxTextureSize, supportsCompute: false, supportsInstancing: true, maxDpr: dpr, fallbackReason: 'webgpu-unavailable' });
     }
     const drawn = get('2d');
     return validateCapsDescriptor({ format: CAPS_FORMAT, selectedBackend: 'canvas2d', maxTextureSize: 4096, supportsCompute: false, supportsInstancing: false, maxDpr: dpr, fallbackReason: drawn ? 'gpu-unavailable' : 'canvas2d-unavailable' });

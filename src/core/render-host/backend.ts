@@ -26,9 +26,21 @@ export interface RenderBackend {
     dispose(): void;
     getResourceStats(): ResourceStats;
 }
+export interface GpuBufferLike { destroy(): void; readonly size?: number; }
+export interface GpuRenderPassLike { setPipeline?(pipeline: object): void; setBindGroup?(index: number, group: object): void; draw?(vertexCount: number): void; end?(): void; }
+export interface GpuCommandEncoderLike { beginRenderPass?(desc: unknown): GpuRenderPassLike | null; finish?(): object; }
+export interface GpuCanvasContextLike { configure?(desc: { device: GpuDeviceLike; format: string }): void; getCurrentTexture?(): { createView(): object } | null; }
 export interface GpuDeviceLike {
-    createBuffer?(desc: unknown): object | null; createRenderPipeline?(desc: unknown): object | null;
-    queue?: { writeBuffer?(target: object, offset: number, data: Float32Array): void }; destroy?(): void; lost?: Promise<unknown>;
+    createShaderModule?(desc: { code: string }): object | null;
+    createBindGroupLayout?(desc: unknown): object | null;
+    createPipelineLayout?(desc: unknown): object | null;
+    createBindGroup?(desc: unknown): object | null;
+    createBuffer?(desc: { size: number; usage: number }): GpuBufferLike | null;
+    createRenderPipeline?(desc: unknown): object | null;
+    createCommandEncoder?(): GpuCommandEncoderLike;
+    queue?: { writeBuffer?(target: GpuBufferLike, offset: number, data: Float32Array): void; submit?(commands: readonly object[]): void };
+    destroy?(): void;
+    lost?: Promise<unknown>;
 }
 function createCounters() {
     const live = new Set<object>();
@@ -58,6 +70,10 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
     const listeners: Array<[string, (event: unknown) => void]> = [];
     let gl: WebGL2RenderingContext | null = null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null;
     let slabBytes = 16, lost = false, disposed = false;
+    const acquireContext = (): WebGL2RenderingContext | null => {
+        if (!canvas) return null;
+        return (options.createContext ? options.createContext(canvas) : canvas.getContext('webgl2')) as WebGL2RenderingContext | null;
+    };
     const releaseAll = (): void => {
         counters.release(handles.program, (target) => gl?.deleteProgram(target));
         counters.release(handles.ubo, (target) => gl?.deleteBuffer(target));
@@ -119,7 +135,7 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
         init(nextCanvas, nextEffect, nextSlab) {
             if (disposed) disposedError();
             canvas = nextCanvas; effect = nextEffect; slabBytes = nextSlab.byteLength;
-            gl = (options.createContext ? options.createContext(nextCanvas) : nextCanvas.getContext('webgl2')) as WebGL2RenderingContext | null;
+            gl = acquireContext();
             if (!gl) fail('backend.webgl2Unavailable', 'canvas', nextCanvas, 'canvas 必须能提供 webgl2 上下文', '换一个 canvas，或在 env.createContext 注入测试上下文');
             lost = false; listen(); build();
         },
@@ -143,7 +159,7 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
         handleContextRestored() {
             if (disposed || !lost) return;
             lost = false;
-            if (canvas) gl = (canvas.getContext('webgl2') as WebGL2RenderingContext | null) ?? gl;
+            gl = acquireContext() ?? gl;
             build();
         },
         dispose() {
@@ -156,16 +172,33 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
     return backend;
 }
 export interface WebGpuBackendOptions { readonly device?: GpuDeviceLike | null; }
+const WEBGPU_SWAPCHAIN_FORMAT = 'bgra8unorm';
 export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderBackend {
     const counters = createCounters();
     let device: GpuDeviceLike | null = options.device ?? null, canvas: RenderCanvasLike | null = null;
-    let effect: EffectDescriptor | null = null, buffer: object | null = null, pipeline: object | null = null;
+    let effect: EffectDescriptor | null = null, context: GpuCanvasContextLike | null = null;
+    let buffer: GpuBufferLike | null = null, bindGroup: object | null = null, bindGroupLayout: object | null = null;
+    let pipelineLayout: object | null = null, shaderModule: object | null = null, pipeline: object | null = null;
     let unpinLoss: (() => void) | null = null, slabBytes = 16, lost = false, disposed = false;
-    const releaseAll = (): void => { counters.release(buffer); counters.release(pipeline); buffer = null; pipeline = null; };
+    const releaseAll = (): void => {
+        counters.release(buffer, (target) => (target as GpuBufferLike).destroy());
+        for (const object of [bindGroup, bindGroupLayout, pipelineLayout, shaderModule, pipeline]) counters.release(object);
+        buffer = bindGroup = bindGroupLayout = pipelineLayout = shaderModule = pipeline = null;
+    };
     const build = (): void => {
         if (!device || !effect) return;
+        shaderModule = counters.track(device.createShaderModule?.({ code: effect.wgslSource }) ?? null);
+        if (!shaderModule) fail('backend.webgpuShader', 'wgslSource', effect.id, '必须能创建 WGSL 着色器模块', '检查 device.createShaderModule 与 WGSL 源码');
+        bindGroupLayout = counters.track(device.createBindGroupLayout?.({ entries: [{ binding: 0, visibility: 0x10, buffer: { type: 'uniform' } }] }) ?? null);
+        if (!bindGroupLayout) fail('backend.webgpuLayout', 'device', device, '必须能创建 uniform bind group layout', '检查 device.createBindGroupLayout');
+        pipelineLayout = counters.track(device.createPipelineLayout?.({ bindGroupLayouts: [bindGroupLayout] }) ?? null);
+        if (!pipelineLayout) fail('backend.webgpuLayout', 'device', device, '必须能创建管线布局', '检查 device.createPipelineLayout');
         buffer = counters.track(device.createBuffer?.({ size: Math.max(slabBytes, 16), usage: 0x40 | 0x08 }) ?? null);
-        pipeline = counters.track(device.createRenderPipeline?.({ layout: 'auto', vertex: { module: 'wgsl' }, fragment: { module: 'wgsl' } }) ?? null);
+        if (!buffer) fail('backend.webgpuBuffer', 'device', device, '必须能创建 uniform buffer', '检查 device.createBuffer');
+        bindGroup = counters.track(device.createBindGroup?.({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer } }] }) ?? null);
+        if (!bindGroup) fail('backend.webgpuBindGroup', 'device', device, '必须能创建 bind group', '检查 device.createBindGroup');
+        pipeline = counters.track(device.createRenderPipeline?.({ layout: pipelineLayout, vertex: { module: shaderModule, entryPoint: 'vs_main' }, fragment: { module: shaderModule, entryPoint: 'fs_main', targets: [{ format: WEBGPU_SWAPCHAIN_FORMAT }] }, primitive: { topology: 'triangle-list' } }) ?? null);
+        if (!pipeline) fail('backend.webgpuPipeline', 'device', device, '必须能创建渲染管线', '检查 device.createRenderPipeline 与 WGSL 入口');
     };
     const watchLoss = (): void => {
         const promise = device?.lost;
@@ -181,7 +214,10 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
             if (disposed) disposedError();
             if (!device) fail('backend.webgpuUnavailable', 'device', device, '必须提供 GPUDevice', '在 env.webgpuDevice 注入设备，或降级到 WebGL2');
             canvas = nextCanvas; effect = nextEffect; slabBytes = nextSlab.byteLength;
-            lost = false; watchLoss(); build();
+            lost = false;
+            context = canvas.getContext('webgpu') as GpuCanvasContextLike | null;
+            context?.configure?.({ device, format: WEBGPU_SWAPCHAIN_FORMAT });
+            watchLoss(); build();
         },
         resize(width, height, dpr) {
             if (disposed) disposedError();
@@ -190,15 +226,26 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
         },
         render(slab) {
             if (disposed) disposedError();
-            if (lost || !device || !buffer) return;
+            if (lost || !device || !buffer || !pipeline || !bindGroup) return;
             device.queue?.writeBuffer?.(buffer, 0, slab.view());
+            const encoder = device.createCommandEncoder?.();
+            if (!encoder?.beginRenderPass || !encoder.finish) return;
+            const view = context?.getCurrentTexture?.()?.createView() ?? null;
+            const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+            if (!pass) return;
+            pass.setPipeline?.(pipeline);
+            pass.setBindGroup?.(0, bindGroup);
+            pass.draw?.(3);
+            pass.end?.();
+            const command = encoder.finish();
+            device.queue?.submit?.([command]);
         },
         handleContextLost() { if (!disposed && !lost) { lost = true; releaseAll(); } },
         handleContextRestored() { if (!disposed && lost) { lost = false; build(); } },
         dispose() {
             if (disposed) return;
             disposed = true; unpinLoss?.(); releaseAll();
-            device = null; canvas = null; effect = null;
+            device = null; canvas = null; effect = null; context = null;
         },
         getResourceStats: () => counters.stats(),
     };
@@ -263,6 +310,11 @@ function createBackend(backendId: RenderBackendId, env: RenderHostEnv): RenderBa
     if (backendId === 'webgl2') return createWebGl2Backend({ createContext: env.createContext ? (canvas) => env.createContext?.(canvas, 'webgl2') : undefined });
     return createCanvas2dFallbackBackend({ createContext: env.createContext ? (canvas) => env.createContext?.(canvas, '2d') : undefined });
 }
+const BACKEND_FALLBACK_ORDER: Record<RenderBackendId, readonly RenderBackendId[]> = {
+    webgpu: ['webgpu', 'webgl2', 'canvas2d'],
+    webgl2: ['webgl2', 'canvas2d'],
+    canvas2d: ['canvas2d'],
+};
 export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): UnifiedRenderHost {
     const canvasCandidate: unknown = options.canvas;
     if (!canvasCandidate || typeof (canvasCandidate as { getContext?: unknown }).getContext !== 'function') fail('host.canvas', 'canvas', canvasCandidate, '必须提供 getContext(kind)', 'createUnifiedRenderHost({ canvas: document.createElement("canvas"), registry })');
@@ -271,9 +323,19 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
     const caps = probeRenderCaps(env);
     const clock = createFrameClock(options.clockOptions);
     const totals = { created: 0, released: 0, listenersAdded: 0, listenersRemoved: 0 };
-    let backend: RenderBackend | null = createBackend(caps.selectedBackend, env);
+    let backend: RenderBackend | null = null;
     let slab: UniformSlab | null = null, effect: EffectDescriptor | null = null;
+    let activeBackendId: RenderBackendId = caps.selectedBackend;
     let disposed = false, timeSec = 0;
+    const capsFor = (backendId: RenderBackendId): CapsDescriptor => ({
+        format: caps.format,
+        selectedBackend: backendId,
+        maxTextureSize: caps.maxTextureSize,
+        supportsCompute: backendId === 'webgpu' && caps.supportsCompute,
+        supportsInstancing: backendId !== 'canvas2d' && caps.supportsInstancing,
+        maxDpr: caps.maxDpr,
+        fallbackReason: caps.fallbackReason,
+    });
     const stats = (): ResourceStats => {
         const current = backend?.getResourceStats() ?? { created: 0, released: 0, live: 0, listenersAdded: 0, listenersRemoved: 0 };
         return {
@@ -302,14 +364,27 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
         return effect;
     };
     const activate = (id: string): void => {
-        const next = options.registry.resolve(id, caps), nextSlab = compileUniformLayout(next.uniforms);
+        let chosen: { effect: EffectDescriptor; slab: UniformSlab; backend: RenderBackend; backendId: RenderBackendId } | null = null;
+        let lastError: unknown = null;
+        for (const candidate of BACKEND_FALLBACK_ORDER[caps.selectedBackend]) {
+            const candidateBackend = createBackend(candidate, env);
+            try {
+                const next = options.registry.resolve(id, capsFor(candidate)), nextSlab = compileUniformLayout(next.uniforms);
+                candidateBackend.init(canvas, next, nextSlab);
+                candidateBackend.resize(canvas.width || 1, canvas.height || 1, 1);
+                chosen = { effect: next, slab: nextSlab, backend: candidateBackend, backendId: candidate };
+                break;
+            } catch (error) {
+                candidateBackend.dispose();
+                lastError = error;
+            }
+        }
+        if (!chosen) throw lastError;
         retire();
-        const nextBackend = createBackend(caps.selectedBackend, env);
-        backend = nextBackend;
-        effect = next; slab = nextSlab;
+        backend = chosen.backend;
+        effect = chosen.effect; slab = chosen.slab;
+        activeBackendId = chosen.backendId;
         try {
-            backend.init(canvas, next, nextSlab);
-            backend.resize(canvas.width || 1, canvas.height || 1, 1);
             const hasRaf = options.clockOptions?.raf !== undefined || typeof globalThis.requestAnimationFrame === 'function';
             if (hasRaf && !clock.active) {
                 clock.start((dtSec) => {
@@ -319,14 +394,14 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
                 });
             }
         } catch (error) {
-            clock.stop(); nextBackend.dispose();
-            effect = null; slab = null; backend = null;
+            clock.stop(); chosen.backend.dispose();
+            effect = null; slab = null; backend = null; activeBackendId = caps.selectedBackend;
             throw error;
         }
     };
     return {
         caps,
-        get backendId() { return caps.selectedBackend; },
+        get backendId() { return activeBackendId; },
         get mountedEffectId() { return effect?.id ?? null; },
         mountEffect(id) {
             alive();

@@ -12,11 +12,18 @@ export const MACHI_UNIFORMS: readonly UniformParamSpec[] = [
 ];
 const WGSL = `struct MachiUniforms { rms: f32, spectralFlux: f32, beatPhase: f32, visualGain: f32, lyricBreath: f32, hueShift: f32, ringCount: f32, glowIntensity: f32 };
 @group(0) @binding(0) var<uniform> u: MachiUniforms;
+struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+  var p = vec2f(f32((idx << 1u) & 2u), f32(idx & 2u));
+  var out: VsOut;
+  out.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  out.uv = p;
+  return out; }
 fn hsl(h: f32, s: f32, l: f32) -> vec3f { let k = vec3f(0.0, 8.0, 4.0); let a = s * min(l, 1.0 - l);
   return l - a * clamp(abs(((h / 30.0 + k) % 12.0) - 6.0) - 3.0, vec3f(-1.0), vec3f(1.0)); }
-@fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
   let d = length(uv - vec2f(0.5)) * 2.0;
-  let wave = 0.5 + 0.5 * sin(d * 18.0 - u.beatPhase * 6.2831);
+  let wave = 0.5 + 0.5 * sin(d * max(u.ringCount, 1.0) - u.beatPhase * 6.2831);
   let ring = smoothstep(0.92, 0.98, wave) * (1.0 - d) * u.visualGain;
   let glow = max(0.0, 1.0 - d) * u.glowIntensity * (0.4 + u.rms);
   return vec4f(hsl(u.hueShift + u.spectralFlux * 120.0, 0.8, 0.35 + u.lyricBreath * 0.3) * (ring + glow), 1.0); }`;
@@ -29,7 +36,7 @@ layout(std140) uniform MachiUniforms { float rms; float spectralFlux; float beat
 in vec2 vUv; out vec4 outColor;
 vec3 hsl(float h, float s, float l) { vec3 k = vec3(0.0, 8.0, 4.0); float a = s * min(l, 1.0 - l);
   return l - a * clamp(abs(mod(h / 30.0 + k, 12.0) - 6.0) - 3.0, -1.0, 1.0); }
-void main() { float d = length(vUv - vec2(0.5)) * 2.0; float wave = 0.5 + 0.5 * sin(d * 18.0 - u.beatPhase * 6.2831);
+void main() { float d = length(vUv - vec2(0.5)) * 2.0; float wave = 0.5 + 0.5 * sin(d * max(u.ringCount, 1.0) - u.beatPhase * 6.2831);
   float ring = smoothstep(0.92, 0.98, wave) * (1.0 - d) * u.visualGain;
   float glow = max(0.0, 1.0 - d) * u.glowIntensity * (0.4 + u.rms);
   outColor = vec4(hsl(u.hueShift + u.spectralFlux * 120.0, 0.8, 0.35 + u.lyricBreath * 0.3) * (ring + glow), 1.0); }`;
