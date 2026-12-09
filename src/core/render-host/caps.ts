@@ -43,7 +43,7 @@ export function fail(code: string, field: string, received: unknown, expected: s
 }
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-    const proto = Object.getPrototypeOf(value);
+    const proto: unknown = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;
 }
 /** 递归拒绝 __proto__ / prototype / constructor 自键，避免公告对象污染原型。 */
@@ -72,8 +72,8 @@ export function validateCapsDescriptor(desc: CapsDescriptor): Readonly<CapsDescr
     required(isPlainObject(desc), 'caps.notObject', 'descriptor', desc, '必须是普通对象', 'validateCapsDescriptor({ format: "caps/1.0", selectedBackend: "canvas2d", ... })');
     assertNoPollution(desc, 'descriptor', 'caps.prototypePollution', '删除 __proto__ / prototype / constructor 字段后用普通对象重建描述符');
     for (const key of Object.keys(desc)) required(CAPS_KEYS.includes(key), 'caps.unknownField', `descriptor.${key}`, key, `只允许 ${CAPS_KEYS.join(', ')}`, '删掉多余字段，或把它加进 CapsDescriptor 契约');
-    const d = desc as CapsDescriptor;
-    required(d.format === CAPS_FORMAT, 'caps.format', 'descriptor.format', d.format, `必须是 "${CAPS_FORMAT}"`, 'format: "caps/1.0"');
+    const d = desc;
+    required((d.format as string) === CAPS_FORMAT, 'caps.format', 'descriptor.format', d.format, `必须是 "${CAPS_FORMAT}"`, 'format: "caps/1.0"');
     required(isRenderBackendId(d.selectedBackend), 'caps.backend', 'descriptor.selectedBackend', d.selectedBackend, `必须是 ${RENDER_BACKENDS.join(' / ')} 之一`, 'selectedBackend: "webgl2"');
     required(typeof d.maxTextureSize === 'number' && Number.isInteger(d.maxTextureSize) && d.maxTextureSize >= 16 && d.maxTextureSize <= 32768, 'caps.maxTextureSize', 'descriptor.maxTextureSize', d.maxTextureSize, '必须是 [16, 32768] 内的整数', 'maxTextureSize: 8192');
     required(typeof d.supportsCompute === 'boolean', 'caps.supportsCompute', 'descriptor.supportsCompute', d.supportsCompute, '必须是 boolean', 'supportsCompute: true');

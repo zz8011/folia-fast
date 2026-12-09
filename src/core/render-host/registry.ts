@@ -156,7 +156,7 @@ function validateEffect(desc: EffectDescriptor): EffectDescriptor {
     if (desc.requiredCaps !== undefined && !isPlainObject(desc.requiredCaps)) fail('effect.requiredCaps', 'effect.requiredCaps', desc.requiredCaps, '必须是普通对象', 'requiredCaps: { supportsCompute: true }');
     if (!SOURCE_REQUIREMENTS[desc.requiredBackend](desc)) fail('effect.source', `effect.${desc.requiredBackend}`, desc.requiredBackend, `requiredBackend 为 ${desc.requiredBackend} 时必须提供对应后端源码`, '补齐对应后端源码或提高 requiredBackend');
     compileUniformLayout(desc.uniforms);
-    const uniforms = Object.freeze(desc.uniforms.map((spec) => Object.freeze({ ...spec, default: Array.isArray(spec.default) ? Object.freeze([...spec.default]) : spec.default })));
+    const uniforms = Object.freeze(desc.uniforms.map((spec) => Object.freeze({ ...spec, default: typeof spec.default === 'number' ? spec.default : Object.freeze(spec.default.slice()) })));
     return Object.freeze({ ...desc, uniforms });
 }
 export function createEffectRegistry(): EffectRegistry {

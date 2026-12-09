@@ -36,7 +36,8 @@ function percentile(sorted: Float32Array, count: number, p: number): number {
     return sorted[Math.min(count - 1, Math.max(0, Math.ceil(p * count) - 1))];
 }
 export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
-    if (options === null || typeof options !== 'object') fail('clock.options', 'options', options, '必须是普通对象', 'createFrameClock({ targetFps: 60 })');
+    const rawOptions: unknown = options;
+    if (rawOptions === null || typeof rawOptions !== 'object') fail('clock.options', 'options', rawOptions, '必须是普通对象', 'createFrameClock({ targetFps: 60 })');
     const raf = options.raf ?? (typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame.bind(globalThis) : undefined);
     const caf = options.caf ?? (typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame.bind(globalThis) : undefined);
     const now = options.now ?? (() => (typeof performance === 'undefined' ? Date.now() : performance.now()));

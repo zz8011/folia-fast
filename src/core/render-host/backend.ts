@@ -2,8 +2,6 @@
 import { fail, probeRenderCaps, type CapsDescriptor, type RenderBackendId, type RenderProbeEnv } from './caps.ts';
 import { compileUniformLayout, type EffectDescriptor, type EffectRegistry, type UniformSlab } from './registry.ts';
 import { createFrameClock, type FrameClockOptions, type FrameTelemetry } from './frameLoop.ts';
-/* eslint-disable @typescript-eslint/no-explicit-any */
-type Any = any;
 export interface RenderCanvasLike {
     width: number;
     height: number;
@@ -29,20 +27,18 @@ export interface RenderBackend {
     getResourceStats(): ResourceStats;
 }
 export interface GpuDeviceLike {
-    createBuffer?(desc: unknown): unknown;
-    createRenderPipeline?(desc: unknown): unknown;
-    destroy?(): void;
-    lost?: Promise<unknown>;
+    createBuffer?(desc: unknown): object | null; createRenderPipeline?(desc: unknown): object | null;
+    queue?: { writeBuffer?(target: object, offset: number, data: Float32Array): void }; destroy?(): void; lost?: Promise<unknown>;
 }
 function createCounters() {
     const live = new Set<object>();
     let created = 0, released = 0, listenersAdded = 0, listenersRemoved = 0;
     return {
         track<T>(object: T | null | undefined): T | null {
-            if (object && typeof object === 'object') { live.add(object as object); created += 1; }
+            if (object && typeof object === 'object') { live.add(object); created += 1; }
             return object ?? null;
         },
-        release(object: object | null | undefined, destroy?: (target: Any) => void): void {
+        release(object: object | null | undefined, destroy?: (target: object) => void): void {
             if (!object || !live.delete(object)) return;
             try { destroy?.(object); } catch { /* 上下文已丢失时 delete 可能抛错，账本仍记成已释放。 */ }
             released += 1;
@@ -53,24 +49,21 @@ function createCounters() {
         stats: (): ResourceStats => ({ created, released, live: created - released, listenersAdded, listenersRemoved }),
     };
 }
-const disposedError = (): never => fail('backend.disposed', 'backend', 'disposed', 'dispose() 之后不能再使用后端', '新建一个后端或宿主');
-const resizeError = (): never => fail('backend.notInitialized', 'backend', 'backendId', '必须先 init', 'host.mountEffect("machi")');
-export interface WebGl2BackendOptions {
-    readonly createContext?: (canvas: RenderCanvasLike) => unknown;
-}
+const disposedError: () => never = () => fail('backend.disposed', 'backend', 'disposed', 'dispose() 之后不能再使用后端', '新建一个后端或宿主');
+const resizeError: () => never = () => fail('backend.notInitialized', 'backend', 'backendId', '必须先 init', 'host.mountEffect("machi")');
+export interface WebGl2BackendOptions { readonly createContext?: (canvas: RenderCanvasLike) => unknown; }
 export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderBackend {
     const counters = createCounters();
-    const handles: { program: Any; ubo: Any; vao: Any } = { program: null, ubo: null, vao: null };
+    const handles: { program: WebGLProgram | null; ubo: WebGLBuffer | null; vao: WebGLVertexArrayObject | null } = { program: null, ubo: null, vao: null };
     const listeners: Array<[string, (event: unknown) => void]> = [];
-    let gl: Any = null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null;
+    let gl: WebGL2RenderingContext | null = null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null;
     let slabBytes = 16, lost = false, disposed = false;
-    const destroy = (name: string) => (object: Any) => gl?.[name]?.(object);
     const releaseAll = (): void => {
-        counters.release(handles.program, destroy('deleteProgram'));
-        counters.release(handles.ubo, destroy('deleteBuffer'));
-        counters.release(handles.vao, destroy('deleteVertexArray'));
+        counters.release(handles.program, (target) => gl?.deleteProgram(target));
+        counters.release(handles.ubo, (target) => gl?.deleteBuffer(target));
+        counters.release(handles.vao, (target) => gl?.deleteVertexArray(target));
         handles.program = handles.ubo = handles.vao = null;
-        for (const object of counters.pending()) counters.release(object, destroy('deleteShader'));
+        for (const object of counters.pending()) counters.release(object, (target) => gl?.deleteShader(target));
     };
     const listen = (): void => {
         const onLost = (event: unknown): void => {
@@ -94,59 +87,63 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
         if (!gl || !effect) return;
         const vs = counters.track(gl.createShader(gl.VERTEX_SHADER));
         const fs = counters.track(gl.createShader(gl.FRAGMENT_SHADER));
+        if (!vs || !fs) return;
         gl.shaderSource(vs, effect.glslVertSource);
         gl.compileShader(vs);
-        if (gl.getShaderParameter?.(vs, gl.COMPILE_STATUS) === false) fail('backend.shader', 'glslVertSource', effect.id, '顶点着色器必须编译通过', '修好 GLSL 300 es 顶点源码');
+        if (gl.getShaderParameter(vs, gl.COMPILE_STATUS) === false) fail('backend.shader', 'glslVertSource', effect.id, '顶点着色器必须编译通过', '修好 GLSL 300 es 顶点源码');
         gl.shaderSource(fs, effect.glslFragSource);
         gl.compileShader(fs);
-        if (gl.getShaderParameter?.(fs, gl.COMPILE_STATUS) === false) fail('backend.shader', 'glslFragSource', effect.id, '片元着色器必须编译通过', '修好 GLSL 300 es 片元源码');
-        handles.program = counters.track(gl.createProgram());
-        gl.attachShader(handles.program, vs);
-        gl.attachShader(handles.program, fs);
-        gl.linkProgram(handles.program);
-        if (gl.getProgramParameter?.(handles.program, gl.LINK_STATUS) === false) fail('backend.link', 'program', effect.id, '着色器程序必须链接成功', '检查 varying / uniform 声明');
-        const blockCount = gl.getProgramParameter?.(handles.program, gl.ACTIVE_UNIFORM_BLOCKS);
-        if (typeof blockCount === 'number' && blockCount > 0) gl.uniformBlockBinding?.(handles.program, 0, 0);
-        else { const blockIndex = gl.getUniformBlockIndex?.(handles.program, 'MachiUniforms'); if (typeof blockIndex === 'number' && blockIndex !== gl.INVALID_INDEX) gl.uniformBlockBinding?.(handles.program, blockIndex, 0); }
-        counters.release(vs, destroy('deleteShader'));
-        counters.release(fs, destroy('deleteShader'));
-        handles.ubo = counters.track(gl.createBuffer());
-        gl.bindBuffer(gl.UNIFORM_BUFFER, handles.ubo);
+        if (gl.getShaderParameter(fs, gl.COMPILE_STATUS) === false) fail('backend.shader', 'glslFragSource', effect.id, '片元着色器必须编译通过', '修好 GLSL 300 es 片元源码');
+        const program = handles.program = counters.track(gl.createProgram());
+        if (!program) return;
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
+        gl.linkProgram(program);
+        if (gl.getProgramParameter(program, gl.LINK_STATUS) === false) fail('backend.link', 'program', effect.id, '着色器程序必须链接成功', '检查 varying / uniform 声明');
+        const blockCount: unknown = gl.getProgramParameter(program, gl.ACTIVE_UNIFORM_BLOCKS);
+        if (typeof blockCount === 'number' && blockCount > 0) gl.uniformBlockBinding(program, 0, 0);
+        else { const blockIndex: unknown = gl.getUniformBlockIndex(program, 'MachiUniforms'); if (typeof blockIndex === 'number' && blockIndex !== gl.INVALID_INDEX) gl.uniformBlockBinding(program, blockIndex, 0); }
+        counters.release(vs, (target) => gl?.deleteShader(target));
+        counters.release(fs, (target) => gl?.deleteShader(target));
+        const ubo = handles.ubo = counters.track(gl.createBuffer());
+        if (!ubo) return;
+        gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
         gl.bufferData(gl.UNIFORM_BUFFER, Math.max(slabBytes, 16), gl.DYNAMIC_DRAW);
-        gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, handles.ubo);
-        handles.vao = counters.track(gl.createVertexArray());
-        gl.bindVertexArray(handles.vao);
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+        const vao = handles.vao = counters.track(gl.createVertexArray());
+        if (!vao) return;
+        gl.bindVertexArray(vao);
     };
     const backend: RenderBackend = {
         backendId: 'webgl2',
         init(nextCanvas, nextEffect, nextSlab) {
             if (disposed) disposedError();
             canvas = nextCanvas; effect = nextEffect; slabBytes = nextSlab.byteLength;
-            gl = (options.createContext ? options.createContext(nextCanvas) : nextCanvas.getContext('webgl2')) as Any;
+            gl = (options.createContext ? options.createContext(nextCanvas) : nextCanvas.getContext('webgl2')) as WebGL2RenderingContext | null;
             if (!gl) fail('backend.webgl2Unavailable', 'canvas', nextCanvas, 'canvas 必须能提供 webgl2 上下文', '换一个 canvas，或在 env.createContext 注入测试上下文');
             lost = false; listen(); build();
         },
         resize(width, height, dpr) {
             if (disposed) disposedError();
             if (!canvas || !gl) resizeError();
-            canvas!.width = Math.round(width * dpr); canvas!.height = Math.round(height * dpr);
-            gl.viewport?.(0, 0, canvas!.width, canvas!.height);
+            canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+            gl.viewport(0, 0, canvas.width, canvas.height);
         },
         render(slab) {
             if (disposed) disposedError();
             if (lost || !gl || !handles.ubo || !handles.program) return;
-            gl.useProgram?.(handles.program);
-            gl.bindBuffer?.(gl.UNIFORM_BUFFER, handles.ubo);
-            gl.bufferSubData?.(gl.UNIFORM_BUFFER, 0, slab.view());
-            gl.bindBufferBase?.(gl.UNIFORM_BUFFER, 0, handles.ubo);
-            gl.bindVertexArray?.(handles.vao);
-            gl.drawArrays?.(gl.TRIANGLES, 0, 3);
+            gl.useProgram(handles.program);
+            gl.bindBuffer(gl.UNIFORM_BUFFER, handles.ubo);
+            gl.bufferSubData(gl.UNIFORM_BUFFER, 0, slab.view());
+            gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, handles.ubo);
+            gl.bindVertexArray(handles.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
         },
         handleContextLost() { if (!disposed && !lost) { lost = true; releaseAll(); } },
         handleContextRestored() {
             if (disposed || !lost) return;
             lost = false;
-            if (canvas) gl = (canvas.getContext('webgl2') as Any) ?? gl;
+            if (canvas) gl = (canvas.getContext('webgl2') as WebGL2RenderingContext | null) ?? gl;
             build();
         },
         dispose() {
@@ -158,9 +155,7 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
     };
     return backend;
 }
-export interface WebGpuBackendOptions {
-    readonly device?: GpuDeviceLike | null;
-}
+export interface WebGpuBackendOptions { readonly device?: GpuDeviceLike | null; }
 export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderBackend {
     const counters = createCounters();
     let device: GpuDeviceLike | null = options.device ?? null, canvas: RenderCanvasLike | null = null;
@@ -169,8 +164,8 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
     const releaseAll = (): void => { counters.release(buffer); counters.release(pipeline); buffer = null; pipeline = null; };
     const build = (): void => {
         if (!device || !effect) return;
-        buffer = counters.track(device.createBuffer?.({ size: Math.max(slabBytes, 16), usage: 0x40 | 0x08 }) as object | null);
-        pipeline = counters.track(device.createRenderPipeline?.({ layout: 'auto', vertex: { module: 'wgsl' }, fragment: { module: 'wgsl' } }) as object | null);
+        buffer = counters.track(device.createBuffer?.({ size: Math.max(slabBytes, 16), usage: 0x40 | 0x08 }) ?? null);
+        pipeline = counters.track(device.createRenderPipeline?.({ layout: 'auto', vertex: { module: 'wgsl' }, fragment: { module: 'wgsl' } }) ?? null);
     };
     const watchLoss = (): void => {
         const promise = device?.lost;
@@ -191,12 +186,12 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
         resize(width, height, dpr) {
             if (disposed) disposedError();
             if (!canvas) resizeError();
-            canvas!.width = Math.round(width * dpr); canvas!.height = Math.round(height * dpr);
+            canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
         },
         render(slab) {
             if (disposed) disposedError();
             if (lost || !device || !buffer) return;
-            (device as { queue?: { writeBuffer?(target: unknown, offset: number, data: Float32Array): void } }).queue?.writeBuffer?.(buffer, 0, slab.view());
+            device.queue?.writeBuffer?.(buffer, 0, slab.view());
         },
         handleContextLost() { if (!disposed && !lost) { lost = true; releaseAll(); } },
         handleContextRestored() { if (!disposed && lost) { lost = false; build(); } },
@@ -209,18 +204,16 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
     };
     return backend;
 }
-export interface Canvas2dBackendOptions {
-    readonly createContext?: (canvas: RenderCanvasLike) => unknown;
-}
+export interface Canvas2dBackendOptions { readonly createContext?: (canvas: RenderCanvasLike) => unknown; }
 export function createCanvas2dFallbackBackend(options: Canvas2dBackendOptions = {}): RenderBackend {
-    let ctx: Any = null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null;
+    let ctx: CanvasRenderingContext2D | null = null, canvas: RenderCanvasLike | null = null, effect: EffectDescriptor | null = null;
     let width = 1, height = 1, lost = false, disposed = false;
     return {
         backendId: 'canvas2d',
         init(nextCanvas, nextEffect) {
             if (disposed) disposedError();
             canvas = nextCanvas; effect = nextEffect;
-            ctx = options.createContext ? options.createContext(nextCanvas) : nextCanvas.getContext('2d');
+            ctx = (options.createContext ? options.createContext(nextCanvas) : nextCanvas.getContext('2d')) as CanvasRenderingContext2D | null;
             if (!ctx) fail('backend.canvas2dUnavailable', 'canvas', nextCanvas, 'canvas 必须能提供 2d 上下文', '换一个 canvas，或在 env.createContext 注入测试上下文');
             lost = false; width = nextCanvas.width || 1; height = nextCanvas.height || 1;
         },
@@ -228,7 +221,7 @@ export function createCanvas2dFallbackBackend(options: Canvas2dBackendOptions = 
             if (disposed) disposedError();
             if (!canvas) resizeError();
             width = Math.round(nextWidth * dpr); height = Math.round(nextHeight * dpr);
-            canvas!.width = width; canvas!.height = height;
+            canvas.width = width; canvas.height = height;
         },
         render(slab, timeSec) {
             if (disposed) disposedError();
@@ -271,8 +264,9 @@ function createBackend(backendId: RenderBackendId, env: RenderHostEnv): RenderBa
     return createCanvas2dFallbackBackend({ createContext: env.createContext ? (canvas) => env.createContext?.(canvas, '2d') : undefined });
 }
 export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): UnifiedRenderHost {
-    const canvas = options?.canvas;
-    if (!canvas || typeof canvas.getContext !== 'function') fail('host.canvas', 'canvas', canvas, '必须提供 getContext(kind)', 'createUnifiedRenderHost({ canvas: document.createElement("canvas"), registry })');
+    const canvasCandidate: unknown = options.canvas;
+    if (!canvasCandidate || typeof (canvasCandidate as { getContext?: unknown }).getContext !== 'function') fail('host.canvas', 'canvas', canvasCandidate, '必须提供 getContext(kind)', 'createUnifiedRenderHost({ canvas: document.createElement("canvas"), registry })');
+    const canvas = canvasCandidate as RenderCanvasLike;
     const env: RenderHostEnv = options.env ?? {};
     const caps = probeRenderCaps(env);
     const clock = createFrameClock(options.clockOptions);
