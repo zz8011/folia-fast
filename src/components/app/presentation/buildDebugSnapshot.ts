@@ -1,4 +1,5 @@
 import type { LyricData, SongResult, PlayerState, ThemeMode, DualTheme } from '../../../types';
+import type { FoliaCoreDebugSnapshot } from '../../../hooks/useFoliaCoreRuntime';
 import { getAudioSrcKind, resolveDebugLyricsSource, resolveDebugSongSource } from '../../../utils/appPlaybackHelpers';
 import { getLineRenderHints } from '../../../utils/lyrics/renderHints';
 
@@ -19,6 +20,7 @@ export const buildDebugSnapshot = ({
     nowPlayingDebug,
     themeMode,
     activeDualTheme,
+    foliaCore,
 }: {
     shortcutLabel: string;
     currentSong: SongResult | null;
@@ -49,6 +51,7 @@ export const buildDebugSnapshot = ({
     } | null;
     themeMode: ThemeMode;
     activeDualTheme: DualTheme;
+    foliaCore?: FoliaCoreDebugSnapshot | null;
 }) => {
     const debugActiveLine = lyrics && currentLineIndex >= 0 ? lyrics.lines[currentLineIndex] ?? null : null;
     const debugNextLine = (() => {
@@ -136,5 +139,6 @@ export const buildDebugSnapshot = ({
         rawNextLine: toRawLineSnapshot(debugNextLine),
         themeMode,
         activeDualTheme,
+        foliaCore: foliaCore ?? null,
     };
 };

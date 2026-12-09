@@ -2076,7 +2076,7 @@
       "count": 25
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 8
+      "count": 5
     },
     "@typescript-eslint/no-unnecessary-type-assertion": {
       "count": 1
@@ -2094,7 +2094,7 @@
       "count": 1
     },
     "react-hooks/exhaustive-deps": {
-      "count": 22
+      "count": 17
     }
   },
   "src/bootstrap.tsx": {
