@@ -57,7 +57,7 @@ describe('vi locale structure and parity with en', () => {
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 const MAIN_TABLES = [
-    ['electron/main.cjs', 'mainLocale'],
+    ['electron/mainLocale.cjs', 'mainLocale'],
     ['electron/modSystem/approval.cjs', 'TRUST_DIALOG_LOCALE'],
     ['electron/modSystem/safeStart.cjs', 'SAFE_START_LOCALE'],
     ['sources/spotify/main/signIn.cjs', 'PAGE_TEXT'],

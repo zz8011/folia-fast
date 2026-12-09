@@ -4,7 +4,7 @@ import { annotateLyricLines } from './renderHints';
 import { buildTimedWords, estimateLrcLineEndTime } from './estimatedLineTiming';
 import type { LyricProcessingOptions } from './types';
 import { TTMLParser } from '@applemusic-like-lyrics/ttml';
-import { DOMParser } from '@xmldom/xmldom';
+import { createMiniXmlDomParser, type MiniXmlElement } from '../../core/data/miniXmlDom.ts';
 import { buildLyricDataFromTTMLResult } from './ttmlConversion';
 
 export type LyricParseFormat = TimedLyricFormat | 'yrc' | 'qrc' | 'krc' | 'awlrc';
@@ -752,7 +752,7 @@ export const parseVTT = (
 
 const ITUNES_TTML_NAMESPACE = 'http://music.apple.com/lyric-ttml-internal';
 
-type XmlDomElement = NonNullable<ReturnType<InstanceType<typeof DOMParser>['parseFromString']>['documentElement']>;
+type XmlDomElement = MiniXmlElement;
 
 const getLocalName = (node: { localName?: string | null; nodeName: string; }): string =>
     node.localName || node.nodeName.split(':').pop() || '';
@@ -780,7 +780,7 @@ const ensureTtmlLineKeys = (documentElement: XmlDomElement | null): void => {
 
 const ttmlDomParser = {
     parseFromString: (source: string, mimeType: string) => {
-        const document = new DOMParser().parseFromString(source, mimeType as 'application/xml');
+        const document = createMiniXmlDomParser().parseFromString(source, mimeType);
         ensureTtmlLineKeys(document.documentElement);
         return document;
     },

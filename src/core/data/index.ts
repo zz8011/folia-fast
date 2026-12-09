@@ -21,3 +21,5 @@ export {
     fftInPlace,
 } from './audioRing.ts';
 export type { Float32Ring, SpectralAnalyzer, SpectralFrame } from './audioRing.ts';
+export { createMiniXmlDomParser } from './miniXmlDom.ts';
+export type { MiniXmlAttribute, MiniXmlDocument, MiniXmlDomParser, MiniXmlElement, MiniXmlNode, MiniXmlText } from './miniXmlDom.ts';
