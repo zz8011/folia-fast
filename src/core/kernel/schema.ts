@@ -60,7 +60,13 @@ function receivedText(value: unknown, meta?: Pick<FieldMeta, 'field' | 'path'>):
         return `string("${safe.length > 40 ? `${safe.slice(0, 40)}…` : safe}")`;
     }
     if (typeof value === 'number' && !Number.isFinite(value)) return String(value);
-    return `${typeof value}(${String(value)})`;
+    let rendered: string;
+    try {
+        rendered = String(value);
+    } catch {
+        rendered = Object.prototype.toString.call(value);
+    }
+    return `${typeof value}(${rendered})`;
 }
 
 function exampleNumber(min: number, max: number): number {
@@ -180,9 +186,17 @@ export function checkSafeKeys(value: unknown, options: CheckSafeKeysOptions = {}
         }
         ancestors.push(node);
         try {
-            const entries: Array<readonly [string, unknown]> = Array.isArray(node)
-                ? node.map((item, index) => [String(index), item] as const)
-                : Object.keys(node).map((key) => [key, (node as Record<string, unknown>)[key]] as const);
+            const entries: Array<readonly [string, unknown]> = [];
+            if (Array.isArray(node)) {
+                for (let index = 0; index < node.length; index += 1) {
+                    if (!(index in node)) continue;
+                    entries.push([String(index), node[index]] as const);
+                }
+            } else {
+                for (const key of Object.keys(node)) {
+                    entries.push([key, (node as Record<string, unknown>)[key]] as const);
+                }
+            }
             for (const [key, child] of entries) {
                 const childPath = joinPointer(path, key);
                 if (isUnsafeKey(key)) {

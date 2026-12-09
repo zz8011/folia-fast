@@ -73,17 +73,25 @@ export function isSensitiveFieldPath(field?: string | null, path?: string | null
 
 const AUTH_SCHEME_PATTERN = /\b(Authorization\s*:\s*)?(Bearer|Basic)\s+[A-Za-z0-9_.~+/=-]+/gi;
 const COOKIE_HEADER_PATTERN = /\b(Set-Cookie|Cookie)\s*:\s*("(?:\\.|[^"\\])*"|[^\r\n]*)/gi;
+const COOKIE_ASSIGNMENT_PATTERN = /\b(cookie)\s*=\s*("(?:\\.|[^"\\])*"|[^\r\n]*)/gi;
 const JSON_PAIR_PATTERN = /"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+const JSON_NONSTRING_PAIR_PATTERN = /"((?:\\.|[^"\\])*)"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\b/g;
+const SINGLE_QUOTED_PAIR_PATTERN = /'((?:\\.|[^'\\])*)'\s*:\s*'((?:\\.|[^'\\])*)'/g;
 const KEY_VALUE_PATTERN = /([A-Za-z][A-Za-z0-9_-]*)\s*([=:])(?!\/\/)\s*("[^"]*"|'[^']*'|[^\s,;&}]+)/g;
 
-// 文本脱敏：遮蔽 Bearer/Basic 凭据、Cookie 整段、JSON 引号写法与 key=value 赋值。
+// 文本脱敏：遮蔽 Bearer/Basic 凭据、Cookie 整段、JSON 引号写法（含非字符串值）、单引号写法与 key=value 赋值。
 export function redactSensitiveText(text: string): string {
     if (typeof text !== 'string' || text.length === 0) return '';
     let output = text;
     output = output.replace(AUTH_SCHEME_PATTERN, '$1$2 [REDACTED]');
     output = output.replace(COOKIE_HEADER_PATTERN, '$1: [REDACTED]');
+    output = output.replace(COOKIE_ASSIGNMENT_PATTERN, '$1=[REDACTED]');
     output = output.replace(JSON_PAIR_PATTERN, (match, key: string) =>
         (isSensitiveKey(key) ? `"${key}": "[REDACTED]"` : match));
+    output = output.replace(JSON_NONSTRING_PAIR_PATTERN, (match, key: string) =>
+        (isSensitiveKey(key) ? `"${key}": "[REDACTED]"` : match));
+    output = output.replace(SINGLE_QUOTED_PAIR_PATTERN, (match, key: string) =>
+        (isSensitiveKey(key) ? `'${key}': '[REDACTED]'` : match));
     output = output.replace(KEY_VALUE_PATTERN, (match, key: string, separator: string) =>
         (isSensitiveKey(key) ? `${key}${separator}[REDACTED]` : match));
     return output;
@@ -104,7 +112,8 @@ function sanitizePreview(value: unknown, seen: WeakSet<object>): unknown {
         if (Array.isArray(value)) return value.map((item) => sanitizePreview(item, seen));
         const plain: Record<string, unknown> = {};
         for (const key of Object.keys(value)) {
-            plain[key] = isSensitiveKey(key) ? '[REDACTED]' : sanitizePreview((value as Record<string, unknown>)[key], seen);
+            const rendered = isSensitiveKey(key) ? '[REDACTED]' : sanitizePreview((value as Record<string, unknown>)[key], seen);
+            Object.defineProperty(plain, key, { value: rendered, enumerable: true, configurable: true, writable: true });
         }
         return plain;
     } finally {

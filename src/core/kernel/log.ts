@@ -51,7 +51,7 @@ export function createTraceId(): string {
 const MAX_SNAPSHOT_DEPTH = 4;
 const MAX_SNAPSHOT_ITEMS = 32;
 
-// 状态快照：写入时深拷贝并脱敏，后续调用方改动对象不会污染历史记录。
+// 状态快照：写入时深拷贝并脱敏，后续调用方改动对象不会污染历史记录；嵌套结构递归冻结防改写。
 function snapshotValue(value: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()): unknown {
     if (value === undefined || value === null) return null;
     if (typeof value === 'string') return safeText(value);
@@ -60,20 +60,32 @@ function snapshotValue(value: unknown, depth = 0, seen: WeakSet<object> = new We
     if (typeof value === 'bigint') return `${value}n`;
     if (typeof value === 'function' || typeof value === 'symbol') return `[${typeof value}]`;
     const object = value;
-    if (object instanceof Error) return { name: object.name, message: safeText(object.message) };
     if (seen.has(object)) return '[Circular]';
     if (depth >= MAX_SNAPSHOT_DEPTH) return '[MaxDepth]';
     seen.add(object);
     try {
-        if (Array.isArray(object)) return object.slice(0, MAX_SNAPSHOT_ITEMS).map((item) => snapshotValue(item, depth + 1, seen));
+        if (object instanceof Error) {
+            const plain: Record<string, unknown> = {
+                name: object.name,
+                message: safeText(object.message),
+            };
+            if (typeof object.stack === 'string') plain.stack = safeText(object.stack);
+            if (object.cause !== undefined && object.cause !== null) plain.cause = snapshotValue(object.cause, depth + 1, seen);
+            return Object.freeze(plain);
+        }
+        if (Array.isArray(object)) {
+            const items = object.slice(0, MAX_SNAPSHOT_ITEMS).map((item) => snapshotValue(item, depth + 1, seen));
+            return Object.freeze(items);
+        }
         const plain: Record<string, unknown> = {};
         let count = 0;
         for (const key of Object.keys(object)) {
             if (count >= MAX_SNAPSHOT_ITEMS) break;
             count += 1;
-            plain[key] = isSensitiveKey(key) ? '[REDACTED]' : snapshotValue((object as Record<string, unknown>)[key], depth + 1, seen);
+            const rendered = isSensitiveKey(key) ? '[REDACTED]' : snapshotValue((object as Record<string, unknown>)[key], depth + 1, seen);
+            Object.defineProperty(plain, key, { value: rendered, enumerable: true, configurable: true, writable: true });
         }
-        return plain;
+        return Object.freeze(plain);
     } finally {
         seen.delete(object);
     }
