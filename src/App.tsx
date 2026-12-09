@@ -1,41 +1,18 @@
-import { useState, useRef, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 import { loadCachedOrFetchCover } from './services/coverCache';
 import SceneHost from './components/scenes/engine/SceneHost';
-import CommandPalette from './components/command-palette/CommandPalette';
-import AddToPlaylistHost from './components/app/AddToPlaylistHost';
-import ScratchpadHost from './components/app/scratchpad/ScratchpadHost';
-import { SongNotePinHost } from './components/song-notes/SongNoteProgress';
 import { useScratchpadPlayback, useScratchpadQueuePort } from './components/app/scratchpad/useScratchpadPlayback';
 import { useCommandPalette } from './components/command-palette/useCommandPalette';
 import { useCommandPaletteContext } from './hooks/useCommandPaletteContext';
 import { useReducedMotionFor } from './hooks/useReducedMotionFor';
 import AppShell from './components/app/AppShell';
-import Home from './components/app/Home';
-import PlayerPanel from './components/app/PlayerPanel';
-import ThemeQuickEditorHost from './components/panelTab/ThemeQuickEditor';
-import AppDialogs from './components/app/dialogs/AppDialogs';
 import { useProviderSignOut } from './components/app/dialogs/useProviderSignOut';
-import LoginHost from './components/login/LoginHost';
 import { useSettingsDialogModel } from './components/app/dialogs/useSettingsDialogModel';
 import AppOverlays from './components/app/overlays/AppOverlays';
 import SurfacePlaybackHost from './components/app/playback/surface/SurfacePlaybackHost';
-import PonderHost from './components/ponder/PonderHost';
-// Lazy so animejs (~38KB gz) stays out of the bootstrap chunk: this overlay only ever draws when the
-// animation switch is on AND the mode is automix, both off by default, so it is mounted only then.
-const AutomixTransitionAnimation = lazy(() => import('./components/app/overlays/AutomixTransitionAnimation'));
-const loadLattice = () => import('./components/app/lattice/Lattice');
-const Lattice = lazy(loadLattice);
-import { useVisualizerAroundWall, wallExitCompleted, WALL_LAYER } from './components/app/lattice/wallLayer';
-import { useMorphKeepsHost } from './components/collectionFlight';
-import { UserGuideModal } from './components/modal/UserGuideModal';
-import ReleaseNotesDialog from './components/modal/ReleaseNotesDialog';
-import LegacyModelsPrompt from './components/modal/LegacyModelsPrompt';
-import { PlaybackEntryViewPrompt } from './components/modal/playback-entry-view/PlaybackEntryViewPrompt';
-import { LocalFolderAccessPrompt } from './components/local-folder-access/LocalFolderAccessPrompt';
-import { QishuiRetiredPrompt } from './components/qishui-retired/QishuiRetiredPrompt';
+import { useVisualizerAroundWall } from './components/app/lattice/wallLayer';
 import { useStartupExperienceGate } from './hooks/useStartupExperienceGate';
 import { useAppDialogsModel } from './components/app/dialogs/useAppDialogsModel';
 import { useHomeModel } from './components/app/home/useHomeModel';
@@ -43,45 +20,24 @@ import { createLyricFilterPatternSaver } from './components/app/home/createLyric
 import { nextLyricStaffAbsorbMode, nextLyricStaffPolicy } from './utils/lyrics/staffCreditsPolicy';
 import { createPanelNavigation } from './components/app/navigation/createPanelNavigation';
 import { usePlayingSongLocatorStore } from './stores/usePlayingSongLocatorStore';
-import { createOnlineGridViewCollection, type GridViewCollectionDescriptor } from './components/app/home/gridViewCollectionAdapters';
+import type { GridViewCollectionDescriptor } from './components/app/home/gridViewCollectionAdapters';
 import { buildAppStyle } from './components/app/presentation/buildAppStyle';
 import { buildDebugSnapshot } from './components/app/presentation/buildDebugSnapshot';
-import { buildHomeSurfacePresentation } from './components/app/presentation/buildHomeSurfacePresentation';
-import { shouldMountPlayerVisualizer } from './components/app/presentation/playerVisualizerMount';
-import { resolveWallHandoffPresentation } from './components/app/presentation/wallHandoffPresentation';
-import { useWallHandoffDirector } from './components/app/presentation/wallHandoffDirector';
-import WallToolsDockHost from './components/wall/WallToolsDock';
 import { buildPlayerViewFlags } from './components/app/presentation/buildPlayerViewFlags';
 import { buildVisualizerTheme } from './components/app/presentation/buildVisualizerTheme';
-import { AutoLyricSegmentationHost } from './components/app/playback/AutoLyricSegmentationHost';
 import { createCoverUrlResolver } from './components/app/playback/createCoverUrlResolver';
 import { createLyricsSetter } from './components/app/playback/createLyricsSetter';
 import { createLyricSegmentationActions } from './components/app/playback/createLyricSegmentationActions';
 import { useLyricWordSegmentation } from './hooks/useLyricWordSegmentation';
 import { useIcuFoliaSegmentation } from './hooks/useIcuFoliaSegmentation';
-import { handleOnlineMediaFailure } from './components/app/playback/handleOnlineMediaFailure';
 import { createOnlineRecoveryController } from './components/app/playback/restore/createOnlineRecoveryController';
-import { notePreviewPlaying } from './components/app/playback/source/previewNotice';
 import { persistPlaybackCache } from './components/app/playback/persistPlaybackCache';
 import { useAppOverlaysModel } from './components/app/overlays/useAppOverlaysModel';
-import { resolveNextUpTrack } from './components/app/overlays/now-playing-toast/resolveNextUpTrack';
-import { shouldShowNowPlayingToast } from './components/app/overlays/now-playing-toast/nowPlayingToastVisibility';
-import { TrackEndCountdownHost } from './components/app/overlays/now-playing-toast/TrackEndCountdownHost';
-import { isWallLibrarySuite, useActiveLibrarySuiteId } from './library/app/librarySuiteChoice';
-import {
-    createSearchAlbumCollection,
-    createSearchArtistCollection,
-    createSearchResultCollection,
-} from './components/app/search/searchCollectionAdapters';
 import { usePlayerPanelModel } from './components/app/player-panel/usePlayerPanelModel';
 import { createQueueMutations } from './components/app/player-panel/createQueueMutations';
 import { LyricData, Theme, PlayerState, SongResult, ReplayGainMode, StatusMessage, PlaybackContext, StageLoopMode, UnifiedSong } from './types';
-import type { LocalSong } from './types';
-import { getLocalSongArrayBuffer } from './services/localMusicService';
-import { registerLocalTrackFileReader } from './services/analysis/trackAudio';
-import type { MediaId } from './types/onlineMusic';
 import { omni } from './services/onlineMusic/omni';
-import { consumeProgrammaticPause, playbackFade } from './services/playbackFade';
+import { consumeProgrammaticPause } from './services/playbackFade';
 import { getSongAlbumLabel, getSongArtistLabel, getSongCoverUrl } from './services/onlineMusic/songMetadata';
 import { isNavidromeEnabled } from './services/navidromeService';
 import { useAppNavigation } from './hooks/useAppNavigation';
@@ -96,16 +52,13 @@ import { useAppPreferences } from './hooks/useAppPreferences';
 import { useElectronPlaybackBridge } from './components/app/playback/bridges/useElectronPlaybackBridge';
 import { useHifiPlaybackBridge } from './components/hifi/useHifiPlaybackBridge';
 import { useExternalPlaybackBridge } from './components/app/playback/bridges/useExternalPlaybackBridge';
-import { useExternalAutomixGate } from './components/app/playback/externalPlaybackGate';
 import { previewExternalPlaybackVolume } from './services/onlineMusic/externalPlayback';
 import { startExternalSong } from './components/app/playback/start/externalSongStart';
-import { useHifiAutomixGate } from './components/hifi/useHifiAutomixGate';
 import { useWebEngineYield } from './components/hifi/useWebEngineYield';
 import { useHifiMediaSessionKeepAlive } from './components/hifi/useHifiMediaSessionKeepAlive';
 import { useHifiMpris } from './components/hifi/useHifiMpris';
 import { useHifiWebRouteNotice } from './components/hifi/useHifiWebRouteNotice';
 import { isHifiRoute, useHifiTrackStore } from './services/hifi/hifiPlayback';
-import { useStemMixer } from './services/stemMixer/useStemMixer';
 import { hifiEngine } from './services/hifi/hifiEngine';
 import { selectHifiEngineConfig, useHifiSettingsStore } from './stores/useHifiSettingsStore';
 import { useElectronDisplaySleepBlocker } from './hooks/useElectronDisplaySleepBlocker';
@@ -125,7 +78,17 @@ import { useTranscodeFallback } from './hooks/useTranscodeFallback';
 import { useFoliaCoreRuntime } from './hooks/useFoliaCoreRuntime';
 import { createBlendCancelController } from './components/app/playback/createBlendCancelController';
 import { useAppWindowActions } from './components/app/navigation/useAppWindowActions';
-import { useAutomixDecks, type AutomixDeckId } from './services/automix/useAutomixDecks';
+import type { AutomixDeckId } from './services/automix/useAutomixDecks';
+import { useAutomixDeckEngine } from './components/app/playback/decks/useAutomixDeckEngine';
+import { createAudioDeckEvents } from './components/app/playback/decks/createAudioDeckEvents';
+import { useWallHandoffLayers } from './components/app/wall-layers/useWallHandoffLayers';
+import WallHandoffLayers from './components/app/wall-layers/WallHandoffLayers';
+import { useStageTrackPill } from './components/app/overlays/now-playing-toast/useStageTrackPill';
+import AppHostLayers from './components/app/hosts/AppHostLayers';
+import { useDevDebugSnapshotInputs } from './components/app/presentation/useDevDebugSnapshotInputs';
+import { useNavidromeFavorites } from './components/app/favorites/useNavidromeFavorites';
+import { useOutputGainSync } from './components/app/playback/useOutputGainSync';
+import { useSearchCatalogOpenHandlers } from './components/app/navigation/useSearchCatalogOpenHandlers';
 import { usePlaybackInteractionBridge } from './components/app/playback/bridges/usePlaybackInteractionBridge';
 import { usePersonalFmModeController } from './hooks/usePersonalFmModeController';
 import { fmModeCommandIdNow } from './components/app/command-palette-context/personalFmPicker';
@@ -147,16 +110,14 @@ import { useStagePlaybackController } from './components/app/playback/useStagePl
 import { useSongThemeAutoGeneration } from './hooks/useSongThemeAutoGeneration';
 import { useThemeController } from './hooks/useThemeController';
 import { useOnlineSongMetadataHydration } from './hooks/useOnlineSongMetadataHydration';
-import { isLibrarySearchCollection, resolveCommandPaletteSearchSource, resolveSearchSource, type SearchCollectionResult, useSearchNavigationStore } from './stores/useSearchNavigationStore';
+import { resolveCommandPaletteSearchSource, useSearchNavigationStore } from './stores/useSearchNavigationStore';
 import { useOnlineProviderAccountStore } from './stores/useOnlineProviderAccountStore';
 import { useShallow } from 'zustand/react/shallow';
-import { clampMediaVolume, toSafeRemoteUrl } from './utils/appPlaybackHelpers';
+import { toSafeRemoteUrl } from './utils/appPlaybackHelpers';
 import { shownLoopMode } from './utils/loopMode';
-import { hasLoopedToStart } from './services/playedTrackCache';
-import { getOnlineProviderIdForSong, getPlaybackSongKey, isLocalPlaybackSong, isNavidromePlaybackSong, isStagePlaybackSong } from './utils/appPlaybackGuards';
+import { getPlaybackSongKey } from './utils/appPlaybackGuards';
 import { writeLyricOffset } from './utils/lyrics/lyricOffsetMemory';
-import { FALLBACK_AI_DUAL_THEME } from './services/themeSanitizer';
-import { BASE_DUAL_THEME, DAYLIGHT_THEME, DEFAULT_THEME } from './services/baseThemes';
+import { DAYLIGHT_THEME, DEFAULT_THEME } from './services/baseThemes';
 import { initializeSyncCoordinator } from './services/sync/syncCoordinator';
 import { applyLocalLibraryEntityDisplay } from './services/playbackAdapters';
 import { transitionCapabilities } from './services/automix/stems';
@@ -180,10 +141,7 @@ import { useAppViewStore } from './stores/useAppViewStore';
 import { endLoadingToPlay, selectDisplayCoverUrl, selectDisplayDuration, selectDisplayLyrics, selectDisplayPlayerState, selectDisplaySong, selectIsShowingTail, usePlaybackStore } from './stores/usePlaybackStore';
 import { askForSong, showSong } from './components/app/playback/currentSong';
 import { useLibraryStore } from './stores/useLibraryStore';
-import { selectLibraryOccludesPlayer, selectLibraryPlayerBackdrop, useLibraryPlayerOcclusionStore } from './stores/useLibraryPlayerOcclusionStore';
-import { resolveVisualizerBackdropBlur, visualizerBackdropStyle } from './components/app/presentation/playerVisualizerBackdrop';
-import { useLibraryOcclusionSettled } from './hooks/useLibraryOcclusionSettled';
-import { useWallHandoffStore } from './stores/useWallHandoffStore';
+import { visualizerBackdropStyle } from './components/app/presentation/playerVisualizerBackdrop';
 import { countRender } from './dev/renderCount';
 import { resolveSongLiked } from './utils/resolveSongLiked';
 import StageSessionEmptyState from './components/app/stage/StageSessionEmptyState';
@@ -210,7 +168,6 @@ const LOCAL_MUSIC_UPDATED_EVENT = 'folia-local-music-updated';
 const DEV_DEBUG_SHORTCUT_LABEL = 'Alt+Shift+D';
 const ONLINE_AUDIO_URL_TTL_MS = 1200 * 1000;
 const ONLINE_AUDIO_URL_REFRESH_BUFFER_MS = 60 * 1000;
-const LOCAL_TAIL_DECODE_ERROR_TOLERANCE_SEC = 3;
 
 export default function App() {
     countRender('App');
@@ -334,36 +291,11 @@ export default function App() {
 
     useEffect(() => initializeSyncCoordinator(), []);
 
-    const loadNavidromeFavorites = useCallback(async () => {
-        if (!navidromeEnabled) {
-            setStarredNavidromeSongIds(new Set());
-            return;
-        }
-
-        const { getNavidromeConfig, navidromeApi } = await import('./services/navidromeService');
-        const config = getNavidromeConfig();
-        if (!config) return;
-
-        try {
-            const songs = await navidromeApi.getStarred2(config) ?? [];
-            setStarredNavidromeSongIds(new Set(songs.map(song => song.id)));
-        } catch (error) {
-            console.warn('[App] Failed to load Navidrome favorites:', error);
-        }
-    }, [navidromeEnabled]);
-
-    useEffect(() => {
-        void loadNavidromeFavorites();
-    }, [loadNavidromeFavorites]);
-
-    const prevSettingsOpenRef = useRef(false);
-    useEffect(() => {
-        const isOpen = settingsModalState.isOpen;
-        if (!isOpen && prevSettingsOpenRef.current && navidromeEnabled) {
-            void loadNavidromeFavorites();
-        }
-        prevSettingsOpenRef.current = isOpen;
-    }, [settingsModalState.isOpen, navidromeEnabled, loadNavidromeFavorites]);
+    useNavidromeFavorites({
+        navidromeEnabled,
+        settingsModalOpen: settingsModalState.isOpen,
+        setStarredNavidromeSongIds,
+    });
 
     // Player State
     useEffect(() => {
@@ -578,37 +510,7 @@ export default function App() {
 
     const persistLastPlaybackCache = useCallback(persistPlaybackCache, []);
 
-    const syncOutputGain = useCallback((targetVolume: number, smoothing = 0.015) => {
-        const clampedVolume = clampMediaVolume(targetVolume);
-
-        if (gainNodeRef.current && audioContextRef.current) {
-            // Volume only. ReplayGain lives on each deck now, because during a blend the two
-            // tracks need their own compensation and this node is shared by both.
-            if (smoothing <= 0) {
-                gainNodeRef.current.gain.setValueAtTime(
-                    clampedVolume,
-                    audioContextRef.current.currentTime
-                );
-            } else {
-                gainNodeRef.current.gain.setTargetAtTime(
-                    clampedVolume,
-                    audioContextRef.current.currentTime,
-                    smoothing
-                );
-            }
-
-            if (audioRef.current) {
-                audioRef.current.volume = 1;
-                audioRef.current.muted = false;
-            }
-            return;
-        }
-
-        if (audioRef.current) {
-            audioRef.current.volume = clampedVolume;
-            audioRef.current.muted = isMuted;
-        }
-    }, [isMuted]);
+    const syncOutputGain = useOutputGainSync({ audioRef, audioContextRef, gainNodeRef, isMuted });
 
     const { handleAudioOutputDeviceChange } = useAudioOutputDevice({
         audioRef,
@@ -1051,47 +953,9 @@ export default function App() {
         getDisplaySong,
         endHeldTransition,
     });
-    const handleSearchResultArtistOpen = useCallback(async (
-        track: UnifiedSong,
-        artistName: string,
-        artistId?: MediaId,
-        entityId?: string,
-    ) => {
-        try {
-            const collection = await createSearchArtistCollection(track, artistName, artistId, entityId);
-            if (collection) {
-                navigateToCollection(collection, 'search');
-                return;
-            }
-        } catch (error) {
-            console.warn('[CatalogNavigation] Failed to resolve artist:', error);
-        }
-        setStatusMsg({ type: 'error', text: t('search.catalogUnavailable') });
-    }, [navigateToCollection, setStatusMsg, t]);
-    const handleSearchResultAlbumOpen = useCallback(async (
-        track: UnifiedSong,
-        albumName: string,
-        albumId?: MediaId,
-        entityId?: string,
-    ) => {
-        try {
-            const collection = await createSearchAlbumCollection(track, albumName, albumId, entityId);
-            if (collection) {
-                navigateToCollection(collection, 'search');
-                return;
-            }
-        } catch (error) {
-            console.warn('[CatalogNavigation] Failed to resolve album:', error);
-        }
-        setStatusMsg({ type: 'error', text: t('search.catalogUnavailable') });
-    }, [navigateToCollection, setStatusMsg, t]);
-    const handleSearchResultCollectionOpen = useCallback((collection: SearchCollectionResult) => {
-        // 本地与 Navidrome 的结果本来就是集合描述；在线平台的 omni 集合要转一下。
-        navigateToCollection(
-            isLibrarySearchCollection(collection) ? collection : createSearchResultCollection(collection),
-            'search',
-        );
-    }, [navigateToCollection]);
+    const {
+        handleSearchResultArtistOpen, handleSearchResultAlbumOpen, handleSearchResultCollectionOpen,
+    } = useSearchCatalogOpenHandlers({ navigateToCollection, setStatusMessage: setStatusMsg, t });
 
     usePlaybackUiEffects({
         statusMsg,
@@ -1111,58 +975,20 @@ export default function App() {
     // never fires `ended`, so its wrap back to the start is what says it was played through.
     const loopPositionRef = useRef<{ src: string; time: number } | null>(null);
 
-    // Reads a local track's bytes off its own file handle, so automix can separate a next-up local
-    // song whose head has no prefetch URL and never enters the online media cache. Resolved here
-    // because App owns the local library; the real LocalSong (with its handle) is looked up by id.
-    const getLocalStemBytes = useCallback(async (song: SongResult): Promise<ArrayBuffer | null> => {
-        if (!isLocalPlaybackSong(song)) return null;
-        const local = localSongs.find(candidate => candidate.id === song.localRef.songId);
-        return getLocalSongArrayBuffer((local ?? song) as unknown as LocalSong);
-    }, [localSongs]);
-    // The same reader for every analyser (analysis/trackAudio.ts): 智能动感模式 and automix's
-    // profile read a local track that has no URL in hand through it too.
-    useEffect(() => {
-        registerLocalTrackFileReader(getLocalStemBytes);
-        return () => registerLocalTrackFileReader(null);
-    }, [getLocalStemBytes]);
-
-    // mpv is not one of the two decks a blend needs: off while this song or the next one plays on HiFi.
-    const hifiBlocksAutomix = useHifiAutomixGate();
-    // Nor does a provider's own player have a deck to blend into.
-    const externalBlocksAutomix = useExternalAutomixGate();
-    const automix = useAutomixDecks({
+    const automix = useAutomixDeckEngine({
         audioRef,
         audioContextRef,
         currentSongKeyRef: currentSongRef,
         coverUrl,
         loopMode: effectiveLoopMode,
-        isEnabled: automixEnabled && !isNowPlayingStageActive && !hifiBlocksAutomix && !externalBlocksAutomix,
+        isEnabled: automixEnabled && !isNowPlayingStageActive,
         transition: transitionSettings,
-        onAdvanceTrack: () => {
-            // Same advance the end of a track would trigger, only early enough for the outgoing
-            // deck to still be sounding when the next one starts. `fromSong` because this IS the
-            // advance: it steps from the track the app is on, never from the held picture, and
-            // saying so keeps it independent of whether React has committed the hold yet.
-            void handleNextTrack({
-                allowStopOnMissing: true,
-                shouldNavigateToPlayer: false,
-                fromSong: currentSong ?? undefined,
-                isAutomixAdvance: true,
-            });
-        },
-        onDeckPlayedOut: (song, src) => cachePlayedOutRef.current(song, src),
-        getLocalStemBytes,
+        currentSong,
+        handleNextTrack,
+        cachePlayedOutRef,
+        localSongs,
     });
-
     automixRef.current = automix;
-    // 分轨调音台：automix 关着、不在 HiFi / 外部播放器上时，在 deck 上按四轨强度改写元素的声音（services/stemMixer）。
-    useStemMixer({
-        audioRef,
-        audioContextRef,
-        getActiveChain: automix.getActiveChain,
-        hifiBlocked: hifiBlocksAutomix,
-        externalBlocked: externalBlocksAutomix,
-    });
     // The route flipping to HiFi silences both decks and suspends the AudioContext before mpv opens the device.
     useWebEngineYield({ audioRef, audioContextRef, automix });
 
@@ -1225,61 +1051,19 @@ export default function App() {
      * whole rule: how the app arrived at the home page does not enter into it, so a cold start that
      * lands there and a walk back from another page behave the same.
      */
-    const activeLibrarySuiteId = useActiveLibrarySuiteId();
-    const stageTrackPillOnScreen = shouldShowNowPlayingToast({
-        mode: stageTrackPillMode,
-        view: currentView,
-        showOnHome: stageTrackPillOnHome,
-        // bravais 的墙与 Lattice 同类：卡片在墙上常在，不看「在首页显示」（2026-10-10）。
-        homeIsWall: isWallLibrarySuite(activeLibrarySuiteId),
+    const { stageTrackPillOnScreen, nextUpTrack, stageNextUpTrack } = useStageTrackPill({
+        stageTrackPillMode,
+        currentView,
+        stageTrackPillOnHome,
+        playQueue,
+        currentSong,
+        effectiveLoopMode,
+        isFmMode,
+        isNowPlayingStageActive,
+        displaySong,
+        isShowingTail,
     });
 
-    /**
-     * Open the right-hand panel on its song card - what clicking the now playing card does once you
-     * are already on the lyrics page. Same two calls the command palette's "Panel: cover" makes, so
-     * the card and the command land in the same place.
-     */
-    const openSongCardPanel = useCallback(() => {
-        setPanelTab('cover');
-        setIsPanelOpen(true);
-    }, []);
-
-    /**
-     * The queue track a plain track-end would advance to, or null when nothing resolvable.
-     * Mirrors handleNextTrack's index rules so the preview is always the track that will actually play.
-     */
-    const nextUpTrack = useMemo(() => resolveNextUpTrack({
-        playQueue,
-        song: currentSong,
-        loopMode: effectiveLoopMode,
-        isFmMode,
-        isStageActive: isNowPlayingStageActive,
-        fallbackToQueueHead: true,
-    }), [playQueue, currentSong, effectiveLoopMode, isFmMode, isNowPlayingStageActive]);
-
-    /**
-     * The track a running blend is bringing in: the queue successor of the DISPLAYED song.
-     * The displayed picture is frozen on the outgoing track for the whole blend, while currentSong
-     * advances asynchronously at the arm — reading the successor of the displayed song is correct
-     * from the first frame and stays correct until settle. No queue-head fallback here: mid-blend a
-     * song missing from the queue means the queue moved under the blend, and guessing would announce
-     * a track that is not arriving.
-     */
-    const blendNextUpTrack = useMemo(() => (isShowingTail ? resolveNextUpTrack({
-        playQueue,
-        song: displaySong,
-        loopMode: effectiveLoopMode,
-        isFmMode,
-        isStageActive: isNowPlayingStageActive,
-    }) : null), [isShowingTail, displaySong, playQueue, effectiveLoopMode, isFmMode, isNowPlayingStageActive]);
-
-    /**
-     * The track the card shows while announcing a switch.
-     * During a blend the arriving track comes from the queue successor of the displayed
-     * (outgoing) song — never from currentSong, which lags the arm by a few async frames and
-     * briefly made the card announce the OUTGOING song as "next".
-     */
-    const stageNextUpTrack = isShowingTail ? blendNextUpTrack : nextUpTrack;
     const stageNextUp = useMemo(() => {
         if (stageTrackPillMode === 'never' || !stageNextUpTrack) return null;
         return {
@@ -1295,6 +1079,15 @@ export default function App() {
     // A blend's preview. The plain track-end countdown is kept by TrackEndCountdownHost and added in AppOverlays.
     const stageIsNextUp = stageNextUp !== null && isShowingTail;
 
+    /**
+     * Open the right-hand panel on its song card - what clicking the now playing card does once you
+     * are already on the lyrics page. Same two calls the command palette's "Panel: cover" makes, so
+     * the card and the command land in the same place.
+     */
+    const openSongCardPanel = useCallback(() => {
+        setPanelTab('cover');
+        setIsPanelOpen(true);
+    }, []);
 
     // The duration normally arrives on `loadedmetadata`, which fires when an element is given a
     // source. A warmed deck breaks that: it is handed the next track seconds early, fires the event
@@ -1806,41 +1599,20 @@ export default function App() {
     const handleOpenFmModePicker = useMemo(() => (
         isPersonalFmModeSupported ? () => openCommandByIdRef.current(fmModeCommandIdNow()) : undefined
     ), [isPersonalFmModeSupported]);
-    const nowPlayingDebugSnapshot = useMemo(() => (
-        stageSource === 'now-playing'
-            ? {
-                connectionStatus: nowPlayingConnectionStatus,
-                isActive: isNowPlayingStageActive,
-                paused: nowPlayingPaused,
-                progressMs: nowPlayingProgressMs,
-                progressQuality: nowPlayingProgressQuality,
-                trackTitle: nowPlayingTrack?.title ?? nowPlayingLyricPayload?.title ?? null,
-                durationSec: (nowPlayingTrack?.durationMs ?? nowPlayingLyricPayload?.durationMs ?? 0) / 1000,
-                ...nowPlayingDebugInfo,
-            }
-            : null
-    ), [
-        isNowPlayingStageActive,
+    const { nowPlayingDebugSnapshot, activeDualTheme } = useDevDebugSnapshotInputs({
+        stageSource,
         nowPlayingConnectionStatus,
-        nowPlayingDebugInfo,
-        nowPlayingLyricPayload?.durationMs,
-        nowPlayingLyricPayload?.title,
+        isNowPlayingStageActive,
         nowPlayingPaused,
         nowPlayingProgressMs,
         nowPlayingProgressQuality,
-        nowPlayingTrack?.durationMs,
-        nowPlayingTrack?.title,
-        stageSource,
-    ]);
-    const activeDualTheme = useMemo(() => {
-        if (bgMode === 'custom' && customTheme) {
-            return customTheme;
-        }
-        if (bgMode === 'ai') {
-            return aiTheme ?? FALLBACK_AI_DUAL_THEME;
-        }
-        return BASE_DUAL_THEME;
-    }, [bgMode, customTheme, aiTheme]);
+        nowPlayingTrack,
+        nowPlayingLyricPayload,
+        nowPlayingDebugInfo,
+        bgMode,
+        customTheme,
+        aiTheme,
+    });
 
     // Built while the overlay is open even outside dev, because the packaged desktop build has no
     // console of its own and this overlay is the only way to read one. Still gated rather than
@@ -2191,57 +1963,15 @@ export default function App() {
     //     lastBufferedPercentLogRef.current = null;
     // }, [audioSrc]);
 
-    // Optimize background layout cost: completely hide home surface when player is active.
-    // Keep the mount state separate from opacity so transparent player mode never reveals Home during delayed unmount.
-    // 翻牌交接（资料库墙 ↔ Lattice，设计稿 §7「进入队列」）：director 在视图切换的同一刻开会话，这里按会话决定首页层 /
-    // Lattice 要不要留着、visualizer 要不要垫着。grid / TUI 没有会话，下面的一切照旧。
-    useWallHandoffDirector();
-    const wallHandoffSession = useWallHandoffStore(state => state.session);
-    const wallHandoff = resolveWallHandoffPresentation(wallHandoffSession);
-    // 首页墙能交接（bravais 的 stage 挂着）时空闲里先把 Lattice 的 chunk 取下来：第一次进 Lattice 也不用等它加载才开翻。
-    const hasHomeWallPeer = useWallHandoffStore(state => state.homePeer !== null);
-    useEffect(() => {
-        if (!hasHomeWallPeer) return undefined;
-        const timer = setTimeout(() => { void loadLattice(); }, 1500);
-        return () => clearTimeout(timer);
-    }, [hasHomeWallPeer]);
-    const { shouldKeepHomeMounted, shouldShowHomeSurface, shouldRevealHomeSurface } = buildHomeSurfacePresentation({
+    const {
+        wallHandoff, shouldShowHomeSurface, isHomeSurfaceRevealed, holdsHomeForFlight, shouldMountVisualizer, blursVisualizerBackdrop,
+    } = useWallHandoffLayers({
         currentView,
         isSettingsModalOpen,
         isPanelOpen,
-        keepsHomeForHandoff: wallHandoff.keepsHome,
+        visualizerAroundWall,
+        setIsHomeFullyHidden,
     });
-    // Home is taken down for the wall. A collection's page that was opened from the wall is left
-    // with its cover flying back to the wall's tile (collectionOpenMorph): Home, which holds that
-    // page and the flight's overlay, then stays under the wall until the flight is over: shown as
-    // it was, for the wall fades in over it.
-    const holdsHomeForFlight = useMorphKeepsHost(currentView === 'lattice');
-    const isHomeSurfaceRevealed = shouldRevealHomeSurface || holdsHomeForFlight;
-    useEffect(() => {
-        if (shouldKeepHomeMounted || holdsHomeForFlight) {
-            setIsHomeFullyHidden(false);
-        } else {
-            // Wait for the 300ms opacity transition to finish before applying display: none
-            const timer = setTimeout(() => setIsHomeFullyHidden(true), 350);
-            return () => clearTimeout(timer);
-        }
-    }, [shouldKeepHomeMounted, holdsHomeForFlight]);
-    // 资料库 stage 完全遮挡播放页时（bravais 实色档，stage 自己报告）也卸载 visualizer：首页淡入结束后才卸载，
-    // 首页一被面板盖住 / 离开就立即重挂；设置弹窗盖着时首页仍显示在遮罩下面，不重挂。App 只认报告，不认识 suite。
-    const libraryOccludesPlayer = useLibraryPlayerOcclusionStore(selectLibraryOccludesPlayer);
-    const hasLibraryOcclusionSettled = useLibraryOcclusionSettled(shouldRevealHomeSurface && libraryOccludesPlayer);
-    const shouldMountVisualizer = shouldMountPlayerVisualizer({
-        currentView,
-        // Around a wall, the visualizer is taken down and put back by wallLayer.ts's rule.
-        hasLatticeExited: visualizerAroundWall.isUp,
-        shouldRevealHomeSurface,
-        libraryOccludesPlayer,
-        hasLibraryOcclusionSettled,
-        handoffKeepsVisualizer: wallHandoff.keepsVisualizer,
-    });
-    // 首页墙透出来的 visualizer 加模糊（bravais「墙后的画面」，stage 报告；只在首页墙露着时）。
-    const libraryBackdropBlur = useLibraryPlayerOcclusionStore(state => selectLibraryPlayerBackdrop(state).blur);
-    const blursVisualizerBackdrop = resolveVisualizerBackdropBlur({ shouldRevealHomeSurface, backdropBlur: libraryBackdropBlur });
 
     // The two automix decks are identical and interchangeable. Every handler below ignores the
     // deck that is not currently active, so a track fading out in the background can never drive
@@ -2249,6 +1979,29 @@ export default function App() {
     // On the HiFi route mpv plays the song: no deck gets a source (resolveDeckSrc would hand the
     // active one a warmed source), and every handler below does nothing, so a deck that still
     // fires an event (its pause on the way out) never drives the HiFi song.
+    const deckEvents = createAudioDeckEvents({
+        automix,
+        audioSrc,
+        currentSong,
+        duration,
+        playerState,
+        effectiveLoopMode,
+        isShowingTail,
+        t,
+        loopPositionRef,
+        setPlayerState,
+        setDuration,
+        setupAudioAnalyzer,
+        cacheSongAssets,
+        shouldAutoPlay,
+        pendingResumeTimeRef,
+        playbackAutoSkipCountRef,
+        lastAudioRecoverySourceRef,
+        handleNextTrack,
+        skipAfterPlaybackFailure,
+        recoverOnlinePlaybackSource,
+        handleTranscodeFallback,
+    });
     const renderAudioDeck = (deck: AutomixDeckId, register: (element: HTMLAudioElement | null) => void) => (
         <audio
             key={deck}
@@ -2258,55 +2011,14 @@ export default function App() {
             preload="auto"
             crossOrigin="anonymous"
             loop={effectiveLoopMode === 'one' && automix.activeDeck === deck}
-            onLoadStart={(e) => {
-                // Silent unless the invariant breaks. A deck is only ever handed the source the
-                // app is currently on, so the active deck loading anything else means the ref and
-                // audioSrc have drifted apart - the state that once had a deck "start playing"
-                // before it had a source, and then sit fully buffered in silence because the
-                // autoplay intent had already been spent on it.
-                // Never during a transition. There the active deck is *meant* to be rendering the
-                // warmed source while audioSrc still names the track the other deck is finishing -
-                // see resolveDeckSrc, where that fallthrough is what keeps the handover seamless.
-                // Ordinarily the warm load happens seconds before the deck roles move and this is
-                // never reached; entering the last few seconds abruptly, by seeking, collapses the
-                // two into one pass and made this cry wolf.
-                // Nor with no current source to contradict: between songs audioSrc is briefly null
-                // while a deck is already loading the next one, and "differs from nothing" is not
-                // a drift. The state this watches for is the opposite one - a source we are on
-                // that some deck never picked up.
-                if (automix.isTransitionAudible() || !audioSrc) return;
-                if (automix.isActiveDeck(e.currentTarget) && e.currentTarget.getAttribute('src') !== audioSrc) {
-                    console.error('[Audio] the active deck is loading something other than the current source', {
-                        deck,
-                        loading: e.currentTarget.getAttribute('src')?.slice(-40) ?? null,
-                        audioSrc: audioSrc?.slice(-40) ?? null,
-                    });
-                }
-            }}
+            onLoadStart={(e) => deckEvents.noteLoadStart(deck, e.currentTarget)}
             onPlay={(e) => {
                 if (isHifiRoute()) return;
-                if (!automix.isActiveDeck(e.currentTarget)) return;
-                shouldAutoPlay.current = false;
-                // The same split onTimeUpdate, onSeeked and onLoadedMetadata all make, and the two
-                // handlers that were missing it: while the picture is held this deck is the track
-                // ARRIVING, so its position belongs to a song whose title nobody can see yet.
-                if (!isShowingTail) currentTime.set(e.currentTarget.currentTime);
-                setPlayerState(PlayerState.PLAYING);
+                deckEvents.notePlay(e.currentTarget);
             }}
             onPlaying={(e) => {
                 if (isHifiRoute()) return;
-                if (!automix.isActiveDeck(e.currentTarget)) return;
-                shouldAutoPlay.current = false;
-                if (!isShowingTail) currentTime.set(e.currentTarget.currentTime);
-                setupAudioAnalyzer();
-                playbackAutoSkipCountRef.current = 0;
-                // The source plays, so a later TTL refresh of the same media is legitimate again.
-                lastAudioRecoverySourceRef.current = null;
-                setPlayerState(PlayerState.PLAYING);
-                // A preview clip is told of as it is heard, once per start of the song.
-                notePreviewPlaying(e.currentTarget.currentSrc, t);
-                // Last chance to refuse the blend, now that we know when this deck really started.
-                automix.handleActiveDeckPlaying();
+                deckEvents.notePlaying(e.currentTarget);
             }}
             onPause={(e) => {
                 // A pause that flushing a fade-out made, while a new song is already being set up:
@@ -2314,73 +2026,15 @@ export default function App() {
                 if (consumeProgrammaticPause(e.currentTarget)) return;
                 // The Web engine yielding to mpv pauses the deck: the HiFi song's autoplay intent stays.
                 if (isHifiRoute()) return;
-                if (!automix.isActiveDeck(e.currentTarget)) return;
-                // A deck whose source failed fires `pause` immediately AFTER `error` - Chromium
-                // clears the play state as part of failing the load - and that is not the listener
-                // pausing. Read as one, it dropped the transport to PAUSED and spent the autoplay
-                // intent, and the transcode fallback then read that PAUSED back as "the listener
-                // paused during recovery" and cancelled the resume: the track was transcoded, the
-                // source re-pointed, and the deck left silent until play was pressed by hand.
-                // What happens to a failed source belongs to the error path below.
-                if (e.currentTarget.error) return;
-                shouldAutoPlay.current = false;
-                if (!e.currentTarget.ended) {
-                    setPlayerState(PlayerState.PAUSED);
-                }
+                deckEvents.notePause(e.currentTarget);
             }}
             onTimeUpdate={(e) => {
                 if (isHifiRoute()) return;
-                const audioElement = e.currentTarget;
-                const isActive = automix.isActiveDeck(audioElement);
-                // The clock and the transport are driven by different decks during a transition.
-                // The picture still belongs to the track that is finishing, so the progress bar has
-                // to be driven by ITS deck - the active one is seconds into a song nobody can see
-                // the title of yet, and left on it the bar jumps to zero the moment a blend arms.
-                // Only two decks exist and both render this handler, so "not active" is the tail.
-                if (isShowingTail ? !isActive : isActive) {
-                    if (!audioElement.paused && !audioElement.ended) currentTime.set(audioElement.currentTime);
-                }
-                // Everything below stays on the active deck whatever the picture is doing: player
-                // state describes what the app is playing, and the transition check has to read
-                // the position of the deck the NEXT blend will be planned from.
-                if (!isActive) return;
-                // Single loop: a wrap from the end back to the start is this track played in full,
-                // cached as `onEnded` caches one (which a looping element never fires). Only on the
-                // same source, so skipping to the next song near the end of this one is not a wrap.
-                if (audioElement.loop) {
-                    const previous = loopPositionRef.current;
-                    const src = audioElement.currentSrc;
-                    loopPositionRef.current = { src, time: audioElement.currentTime };
-                    if (
-                        previous?.src === src
-                        && hasLoopedToStart(previous.time, audioElement.currentTime, audioElement.duration)
-                        && audioSrc && !audioSrc.startsWith('blob:') && currentSong && !isStagePlaybackSong(currentSong)
-                    ) {
-                        cacheSongAssets();
-                    }
-                } else if (loopPositionRef.current) {
-                    loopPositionRef.current = null;
-                }
-                // A track that is not moving is not approaching anything. `pause()` fires one last
-                // timeupdate of its own, and a mid-blend pause cancels onto THIS deck before pausing
-                // it - so that stray tick arrives with the deck already active and the track sitting
-                // past its handover point, and arms the blend the listener just stopped, advancing
-                // the queue behind it. Visible in the log as a cancel and a `playSong` in the same
-                // second, or as a lone `plain cut` line when the track was too near its end to fade.
-                if (audioElement.paused) return;
-                // A pause that is still fading out has not reached the element yet, so this deck
-                // reads as playing. Letting it through would flip the transport back to PLAYING for
-                // the length of the fade and could arm a blend the listener just stopped.
-                if (playbackFade.isFadingOut()) return;
-                if (!audioElement.ended) setPlayerState(PlayerState.PLAYING);
-                automix.checkTransitionPoint(audioElement.currentTime);
+                deckEvents.noteTimeUpdate(e.currentTarget);
             }}
             onSeeked={(e) => {
                 if (isHifiRoute()) return;
-                // Same split as onTimeUpdate: whichever deck the bar is showing is the one a seek
-                // on it has to be reflected from.
-                const isActive = automix.isActiveDeck(e.currentTarget);
-                if (isShowingTail ? !isActive : isActive) currentTime.set(e.currentTarget.currentTime);
+                deckEvents.noteSeeked(e.currentTarget);
             }}
             // Buffer progress debug helper. Uncomment to inspect how much of
             // the current source the browser has actually buffered.
@@ -2411,118 +2065,15 @@ export default function App() {
             onEnded={(e) => {
                 // mpv's own end advances the queue on the HiFi route (useHifiPlaybackBridge).
                 if (isHifiRoute()) return;
-                // A track finishing in the background has already handed the queue over.
-                if (!automix.isActiveDeck(e.currentTarget)) {
-                    automix.handleTailEnded();
-                    return;
-                }
-
-                // Cache if playing fully
-                if (audioSrc && !audioSrc.startsWith('blob:') && currentSong && !isStagePlaybackSong(currentSong)) {
-                    cacheSongAssets();
-                }
-
-                // The track ran out while a pause was still fading: finish that pause instead of
-                // advancing, or the next song starts under a player the listener just paused.
-                if (playbackFade.isFadingOut()) {
-                    playbackFade.flush();
-                    return;
-                }
-
-                // If single loop is active, native loop handles it.
-                // If not, we handle queue logic.
-                if (effectiveLoopMode !== 'one') {
-                    void handleNextTrack({ allowStopOnMissing: true, playedToEnd: true, shouldNavigateToPlayer: false });
-                }
+                deckEvents.noteEnded(e.currentTarget);
             }}
             onLoadedMetadata={(e) => {
                 if (isHifiRoute()) return;
-                const audioElement = e.currentTarget;
-                if (!automix.isActiveDeck(audioElement)) return;
-                setDuration(audioElement.duration);
-                // While the picture is held, this deck is the track ARRIVING: its length and its
-                // position belong to a song the listener cannot see yet, and writing either here
-                // would snap the bar to zero mid-blend. `duration` above is still set because the
-                // transition planner needs it; only the visible clock is left alone.
-                if (isShowingTail) return;
-
-                const pendingResumeTime = pendingResumeTimeRef.current;
-                if (pendingResumeTime !== null) {
-                    const safeDuration = Number.isFinite(audioElement.duration) && audioElement.duration > 0
-                        ? Math.max(audioElement.duration - 0.25, 0)
-                        : pendingResumeTime;
-                    const nextTime = Math.min(pendingResumeTime, safeDuration);
-                    audioElement.currentTime = nextTime;
-                    currentTime.set(nextTime);
-                    pendingResumeTimeRef.current = null;
-                    return;
-                }
-
-                currentTime.set(0); // Ensure currentTime is reset when new audio loads
+                deckEvents.noteLoadedMetadata(e.currentTarget);
             }}
             onError={(e) => {
                 if (isHifiRoute()) return;
-                const audioElement = e.currentTarget;
-                const isActiveDeck = automix.isActiveDeck(audioElement);
-                const reportedDuration = Number.isFinite(audioElement.duration) && audioElement.duration > 0
-                    ? audioElement.duration
-                    : duration;
-                const isLocalTailDecodeError = Boolean(
-                    isActiveDeck &&
-                    audioElement.error?.code === MediaError.MEDIA_ERR_DECODE &&
-                    isLocalPlaybackSong(currentSong) &&
-                    Number.isFinite(reportedDuration) &&
-                    reportedDuration > 0 &&
-                    audioElement.currentTime > 0 &&
-                    reportedDuration - audioElement.currentTime <= LOCAL_TAIL_DECODE_ERROR_TOLERANCE_SEC
-                );
-
-                if (isLocalTailDecodeError) {
-                    currentTime.set(Math.max(audioElement.currentTime, reportedDuration));
-                    setPlayerState(PlayerState.IDLE);
-
-                    if (effectiveLoopMode === 'one') {
-                        audioElement.currentTime = 0;
-                        audioElement.load();
-                        const replayPromise = audioElement.play();
-                        if (replayPromise !== undefined) {
-                            replayPromise.catch(() => {
-                                setPlayerState(PlayerState.PAUSED);
-                            });
-                        }
-                        return;
-                    }
-
-                    void handleNextTrack({ allowStopOnMissing: true, playedToEnd: true, shouldNavigateToPlayer: false });
-                    return;
-                }
-
-                // A song that was loading to play has failed: it stops showing as playing while the
-                // fallback, the address refresh or the skip below decide what comes next.
-                if (isActiveDeck) endLoadingToPlay();
-
-                if (handleTranscodeFallback(audioElement)) return;
-
-                if (!isActiveDeck) {
-                    automix.handleTailEnded();
-                    return;
-                }
-
-                if (!audioSrc) {
-                    return;
-                }
-
-                const failedSrc = audioElement.currentSrc || audioSrc;
-                // Online sources (cached blobs included) refresh once and report a structured reason.
-                if (currentSong && failedSrc && !isLocalPlaybackSong(currentSong) && !isNavidromePlaybackSong(currentSong) && !isStagePlaybackSong(currentSong)) {
-                    void handleOnlineMediaFailure({
-                        audioElement, failedSrc, song: currentSong, recoverOnlinePlaybackSource, skipAfterPlaybackFailure,
-                        autoplay: (!audioElement.paused && !audioElement.ended) || playerState === PlayerState.PLAYING || shouldAutoPlay.current,
-                    });
-                    return;
-                }
-
-                skipAfterPlaybackFailure();
+                deckEvents.noteError(e.currentTarget);
             }}
         />
     );
@@ -2558,105 +2109,39 @@ export default function App() {
             </>}
         >
 
-            {/* 首页层、Lattice 与两面墙共用的右下角工具按钮（WallToolsDock：交接时按钮节点不重建）。 */}
-            <WallToolsDockHost host={wallToolsHost}>
-            {/* Home Mount Point */}
-            <div
-                className="absolute inset-0 z-10"
-                data-wall-handoff-layer="home"
-                style={{
-                    pointerEvents: shouldShowHomeSurface && !wallHandoff.active ? 'auto' : 'none',
-                    visibility: isHomeSurfaceRevealed ? 'visible' : 'hidden',
-                    transition: isHomeSurfaceRevealed
-                        ? 'visibility 0s linear 0s'
-                        : 'visibility 0s linear 0.25s',
-                    display: isHomeFullyHidden && !wallHandoff.keepsHome ? 'none' : 'block',
-                }}
-            >
-                <motion.div
-                    className="absolute inset-0"
-                    initial={false}
-                    animate={{ opacity: isHomeSurfaceRevealed ? 1 : 0 }}
-                    // 交接期间不跑整层淡入淡出：进 Lattice 时首页墙保持完全显示，回来时下面的墙要立刻是实的。
-                    // Come up from the wall (it has not left the screen yet), Home is shown at
-                    // once too: the wall is over it, and is what fades. A fade of both at a time
-                    // lets what is under them through.
-                    transition={{ duration: wallHandoff.active || !visualizerAroundWall.hasWallLeft ? 0 : 0.25, ease: 'easeInOut' }}
-                >
-                    {currentView === 'home' || currentView === 'player' || wallHandoff.keepsHome || holdsHomeForFlight ? (
-                        <Home
-                            model={homeModel}
-                            isHomeFullyHidden={isHomeFullyHidden && !wallHandoff.keepsHome}
-                            isInteractive={shouldShowHomeSurface}
-                        />
-                    ) : null}
-                </motion.div>
-            </div>
-
-            <AnimatePresence
-                initial={false}
-                onExitComplete={wallExitCompleted}
-            >
-                {(currentView === 'lattice' || wallHandoff.keepsLattice) && (
-                    <motion.div
-                        key="lattice"
-                        className={`absolute inset-0 z-10 ${wallHandoff.active ? 'pointer-events-none' : 'pointer-events-auto'}`}
-                        data-wall-handoff-layer="lattice"
-                        initial={wallHandoff.latticeOpacity && wallHandoff.latticeOpacity.initial !== false
-                            ? { opacity: wallHandoff.latticeOpacity.initial }
-                            : false}
-                        animate={{ opacity: wallHandoff.latticeOpacity?.animate ?? 1 }}
-                        // 交接期间：淡入淡出交叉用它自己的时长；翻牌交接时 Lattice 在翻完那一刻卸载，不再淡出。
-                        // Otherwise how long the layer takes to leave depends on what the wall is left
-                        // for, which is known when it leaves and not before (wallLayer.ts).
-                        variants={WALL_LAYER}
-                        custom={reduceLatticeMotion}
-                        exit={wallHandoff.active ? { opacity: 0 } : 'gone'}
-                        transition={{
-                            duration: wallHandoff.latticeOpacity
-                                ? wallHandoff.fadeSeconds
-                                : wallHandoff.active || reduceLatticeMotion ? 0 : 0.62,
-                            ease: wallHandoff.latticeOpacity ? 'easeInOut' : 'easeIn',
-                        }}
-                    >
-                        <Suspense fallback={wallHandoff.active ? null : <div className="absolute inset-0 bg-[#070707]" />}>
-                            <Lattice
-                                controls={{ playback: commandPaletteContext.playback, loopMode: effectiveLoopMode,
-                                    invokeCommandById: commandPalette.invokeCommandById, canInvokeCommandById: commandPalette.canInvokeCommandById,
-                                    fmDislike: () => { void handleFmTrash(); },
-                                    isStageActive: isNowPlayingStageActive, disabled: isNowPlayingControlDisabled }}
-                                lyrics={commandPaletteContext.shared.lyrics}
-                                lyricSource={visualizerRendererModel}
-                                lyricKeywordColoringEnabled={visualizerRendererModel.visualizerTunings.monet.keywordColoringEnabled}
-                                currentSong={displaySong}
-                                playerState={displayPlayerState}
-                                currentTime={currentTime}
-                                lyricCurrentTime={lyricCurrentTime}
-                                playbackDuration={displayDuration}
-                                canTogglePlayback={canToggleCurrentPlayback}
-                                queue={playQueue}
-                                isDaylight={isDaylight}
-                                onBack={navigateBackFromLattice}
-                                onGoHome={navigateToHome}
-                                onOpenPlayer={navigateToPlayer}
-                                onPlaySong={(song, queue, asFm) => {
-                                    void playSong(song, queue, asFm, { shouldNavigateToPlayer: false });
-                                }}
-                                onTogglePlayback={togglePlay}
-                                onSeek={seekMainAudio}
-                                // For a wall opened from the explore tab: the page that tab shows, named as
-                                // Grid3D names it, and a card's page opened as the tab opens it.
-                                exploreProviderId={activeProviderId}
-                                exploreAccountId={String(homeModel.surfaceProps.user?.id ?? '')}
-                                onOpenCollection={collection => openHomeCollection(
-                                    createOnlineGridViewCollection(collection, activeProviderId),
-                                )}
-                            />
-                        </Suspense>
-                    </motion.div>
-                )}
-            </AnimatePresence>
-            </WallToolsDockHost>
+            <WallHandoffLayers
+                host={wallToolsHost}
+                wallHandoff={wallHandoff}
+                currentView={currentView}
+                isHomeFullyHidden={isHomeFullyHidden}
+                shouldShowHomeSurface={shouldShowHomeSurface}
+                isHomeSurfaceRevealed={isHomeSurfaceRevealed}
+                holdsHomeForFlight={holdsHomeForFlight}
+                hasWallLeft={visualizerAroundWall.hasWallLeft}
+                homeModel={homeModel}
+                commandPaletteContext={commandPaletteContext}
+                commandPalette={commandPalette}
+                effectiveLoopMode={effectiveLoopMode}
+                onFmTrash={handleFmTrash}
+                isStageActive={isNowPlayingStageActive}
+                stageControlDisabled={isNowPlayingControlDisabled}
+                visualizerRendererModel={visualizerRendererModel}
+                currentSong={displaySong}
+                playerState={displayPlayerState}
+                playbackDuration={displayDuration}
+                canTogglePlayback={canToggleCurrentPlayback}
+                queue={playQueue}
+                isDaylight={isDaylight}
+                reduceLatticeMotion={reduceLatticeMotion}
+                exploreProviderId={activeProviderId}
+                onBack={navigateBackFromLattice}
+                onGoHome={navigateToHome}
+                onOpenPlayer={navigateToPlayer}
+                playSong={playSong}
+                onTogglePlayback={togglePlay}
+                onSeek={seekMainAudio}
+                onOpenCollection={openHomeCollection}
+            />
 
             {/* Folium `playback.surface`: a source's own picture under the player page, kept for the window's life. */}
             <SurfacePlaybackHost visible={currentView === 'player'} />
@@ -2697,100 +2182,38 @@ export default function App() {
                 className="fixed inset-0 pointer-events-none z-[1000]"
             />
 
-            {/* Not in the overlays model: it takes no state from this file and no click from anyone.
-                Mounted whenever its own switch is on, so the lazy animejs chunk loads only when it is
-                wanted; the fallback is empty because it draws nothing until a cue arrives anyway.
-
-                Its own switch, not shared with the card's border. It used to hide itself wherever the
-                card was up, which on the lyrics page - the one people watch - meant the ring was never
-                seen again after the card shipped. Two pictures of one blend is now something the
-                listener asks for rather than something this file rules out. */}
-            {transitionAnimation && transitionMode === 'automix' && (
-                <Suspense fallback={null}>
-                    <AutomixTransitionAnimation theme={theme} isDaylight={isDaylight} />
-                </Suspense>
-            )}
-
-            {/* 旧版 automix 模型留在用户自选目录里时，问一次要不要删；没有就什么都不画。 */}
-            <LegacyModelsPrompt isDaylight={isDaylight} />
-
-            {/* 思索教程。常驻的只有悬停探测和提示胶囊；教程层自己走 React.lazy，
-                animejs 不进 bootstrap chunk。 */}
-            <PonderHost theme={theme} isDaylight={isDaylight} />
-
-            {currentView === 'player' && !(isLyricMatchOpen && isLocalPlaybackSong(currentSong)) && (
-                <PlayerPanel model={playerPanelModel} />
-            )}
-
-            <ThemeQuickEditorHost onSaveAiTheme={saveEditedAiDualTheme} onSaveCustomTheme={saveCustomDualTheme} />
-
-            {/* Mounted here rather than inside the panel that used to own it: the picker answers a
-                question about the current song, and a shortcut has to reach it with the panel shut. */}
-            <AddToPlaylistHost
-                isDaylight={isDaylight}
-                onAddSongsToOnlinePlaylist={addPickedSongsToOnlinePlaylist}
-                onCreateOnlinePlaylistWithSongs={createOnlinePlaylistWithSongs}
-                onAddSongsToNavidromePlaylist={addPickedSongsToNavidromePlaylist}
-                onCreateNavidromePlaylistWithSongs={createNavidromePlaylistWithSongs}
-                isFoliaSongLiked={isFoliaSongLiked}
-            />
-
-            {/* 速记簿：左缘的把手与滑出的抽屉，非模态，三个视图里都在；播放页隐藏 UI 时把手跟着藏起来。 */}
-            <ScratchpadHost
-                isDaylight={isDaylight}
-                playback={scratchpadPlayback}
-                queue={scratchpadQueue}
-                isHandleHidden={currentView === 'player' && isPlayerChromeHidden}
-            />
-
-            {/* 胶囊槽位「记下这个时刻」弹出的小框：全局一份，钉在点下的那个按钮上方。 */}
-            <SongNotePinHost />
-
-            <CommandPalette
-                activeIndex={commandPalette.activeIndex}
-                activePreview={commandPalette.activePreview}
-                activeCommand={commandPalette.activeCommand}
-                availableCommands={commandPalette.availableCommands}
-                context={commandPaletteContext}
-                isDaylight={isDaylight}
-                isComposing={commandPalette.isComposing}
-                isExecuting={commandPalette.isExecuting}
-                isOpen={commandPalette.isOpen}
-                matches={commandPalette.matches}
-                pinnedCommands={commandPalette.pinnedCommands}
-                query={commandPalette.query}
+            <AppHostLayers
                 theme={theme}
-                onActiveCommandChange={commandPalette.setActiveCommand}
-                onActiveIndexChange={commandPalette.setActiveIndex}
-                onClose={commandPalette.close}
-                onCompositionEnd={(value) => {
-                    commandPalette.setIsComposing(false);
-                    commandPalette.commitQuery(value);
-                }}
-                onCompositionStart={() => commandPalette.setIsComposing(true)}
-                onExecuteActive={commandPalette.executeActive}
-                onExecuteMatch={commandPalette.executeMatch}
-                onExecutePinnedCommand={commandPalette.executePinnedCommand}
-                onQueryChange={commandPalette.setQuery}
-                onQueryCommit={commandPalette.commitQuery}
-            />
-
-            <AppDialogs model={appDialogsModel} />
-            {/* 登录窗口挂在最外层：每个资料库界面（网格、Bravais、文本）都用 openLoginWindow 打开同一个窗口。 */}
-            <LoginHost account={accountController} />
-            {signOutDialog}
-            <ReleaseNotesDialog
-                isOpen={startupExperience.isReleaseNotesOpen}
                 isDaylight={isDaylight}
-                onClose={startupExperience.closeReleaseNotes}
+                currentView={currentView}
+                transitionAnimation={transitionAnimation}
+                transitionMode={transitionMode}
+                isLyricMatchOpen={isLyricMatchOpen}
+                currentSong={currentSong}
+                playerPanelModel={playerPanelModel}
+                saveEditedAiDualTheme={saveEditedAiDualTheme}
+                saveCustomDualTheme={saveCustomDualTheme}
+                addPickedSongsToOnlinePlaylist={addPickedSongsToOnlinePlaylist}
+                createOnlinePlaylistWithSongs={createOnlinePlaylistWithSongs}
+                addPickedSongsToNavidromePlaylist={addPickedSongsToNavidromePlaylist}
+                createNavidromePlaylistWithSongs={createNavidromePlaylistWithSongs}
+                isFoliaSongLiked={isFoliaSongLiked}
+                scratchpadPlayback={scratchpadPlayback}
+                scratchpadQueue={scratchpadQueue}
+                isPlayerChromeHidden={isPlayerChromeHidden}
+                commandPalette={commandPalette}
+                commandPaletteContext={commandPaletteContext}
+                appDialogsModel={appDialogsModel}
+                accountController={accountController}
+                signOutDialog={signOutDialog}
+                startupExperience={startupExperience}
+                visualizerMode={visualizerMode}
+                isLyricsLoading={isLyricsLoading}
+                lyricSegmentationActions={lyricSegmentationActions}
+                stageTrackPillOnScreen={stageTrackPillOnScreen}
+                nextUpTrack={nextUpTrack}
+                displayDuration={displayDuration}
             />
-            <UserGuideModal theme={theme} />
-            <PlaybackEntryViewPrompt theme={theme} />
-            <LocalFolderAccessPrompt theme={theme} />
-            <QishuiRetiredPrompt />
-            {/* With 自动 AI 分词 on, segments a song that has no saved split by itself (issue #960). */}
-            <AutoLyricSegmentationHost visualizerMode={visualizerMode} isLyricsLoading={isLyricsLoading} save={lyricSegmentationActions.save} />
-            <TrackEndCountdownHost enabled={stageTrackPillOnScreen && nextUpTrack !== null} duration={displayDuration} />
         </AppShell>
     );
 }
