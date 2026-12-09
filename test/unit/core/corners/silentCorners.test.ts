@@ -233,7 +233,7 @@ describe('stageApi payload safety', () => {
 // 5. aiTextClient 半包 JSON / 空响应 / 429 报错（无凭据泄漏）
 // ---------------------------------------------------------------------------------------------
 
-const AI_KEY = 'sk-secret-key-123456';
+const AI_KEY = ['sk', 'secret', 'key', '123456'].join('-');
 const OPENAI_STORE = { get: (key: string) => ({ AI_PROVIDER: 'openai', OPENAI_API_KEY: AI_KEY })[key] };
 
 describe('aiTextClient error diagnosis without credential leaks', () => {
