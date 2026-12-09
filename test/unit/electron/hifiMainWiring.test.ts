@@ -150,6 +150,22 @@ describe('main.cjs: mpv stops when the page driving it is gone for good', () => 
         expect(hifiSession.stop).toHaveBeenCalledTimes(1);
     });
 
+    it('closed: leaves macOS wallpaper mode when it is still on, and only then', () => {
+        const exit = vi.fn();
+        closed({ macWallpaperMode: { isActive: () => true, exit } }).run();
+        expect(exit).toHaveBeenCalledTimes(1);
+
+        const untouched = vi.fn();
+        closed({ macWallpaperMode: { isActive: () => false, exit: untouched } }).run();
+        expect(untouched).not.toHaveBeenCalled();
+    });
+
+    it('closed: wallpaper mode refusing to leave does not keep mpv from being stopped', () => {
+        const { run, hifiSession } = closed({ macWallpaperMode: { isActive: () => true, exit: () => { throw new Error('exit failed'); } } });
+        expect(run).not.toThrow();
+        expect(hifiSession.stop).toHaveBeenCalledTimes(1);
+    });
+
     it('closed: the old window of a rebuild does not stop mpv, since mainWindow already points at the new one', () => {
         const { run, hifiSession } = closed({ mainWindow: createWin() });
         run();
