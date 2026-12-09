@@ -1,5 +1,5 @@
 // 内核 Schema 防线：原型污染 / 深度 / 循环引用拦截，Fail-Fast 校验器与安全 JSON 解析。
-import { FoliaContractError, suggestField, type FoliaErrorCode } from './errors.ts';
+import { FoliaContractError, isSensitiveFieldPath, redactSensitiveText, suggestField, type FoliaErrorCode } from './errors.ts';
 
 export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -52,8 +52,13 @@ function raise(code: FoliaErrorCode, meta: FieldMeta, detail: RaiseDetail): neve
     });
 }
 
-function receivedText(value: unknown): string {
-    if (typeof value === 'string') return `string("${value.length > 40 ? `${value.slice(0, 40)}…` : value}")`;
+// 格式化出错时的实参摘要：敏感字段或路径直接遮蔽，避免明文凭据进入错误消息。
+function receivedText(value: unknown, meta?: Pick<FieldMeta, 'field' | 'path'>): string {
+    if (meta !== undefined && isSensitiveFieldPath(meta.field, meta.path)) return '[REDACTED]';
+    if (typeof value === 'string') {
+        const safe = redactSensitiveText(value);
+        return `string("${safe.length > 40 ? `${safe.slice(0, 40)}…` : safe}")`;
+    }
     if (typeof value === 'number' && !Number.isFinite(value)) return String(value);
     return `${typeof value}(${String(value)})`;
 }
@@ -68,7 +73,7 @@ export function assertFiniteRange(value: unknown, min: number, max: number, meta
     const expected = `finite number in [${min}, ${max}]`;
     if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
         raise('INVALID_ARGUMENT', meta, {
-            message: `${meta.field} must be a ${expected}; received ${receivedText(value)}`, received: value, expected,
+            message: `${meta.field} must be a ${expected}; received ${receivedText(value, meta)}`, received: value, expected,
             fixExample: meta.fixExample ?? `{ "${meta.field}": ${exampleNumber(min, max)} }`,
             hint: 'NaN and Infinity are never valid; out-of-range values are rejected, not clamped silently.',
         });
@@ -79,7 +84,7 @@ export function assertIntRange(value: unknown, min: number, max: number, meta: F
     const expected = `integer in [${min}, ${max}]`;
     if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
         raise('INVALID_ARGUMENT', meta, {
-            message: `${meta.field} must be an ${expected}; received ${receivedText(value)}`, received: value, expected,
+            message: `${meta.field} must be an ${expected}; received ${receivedText(value, meta)}`, received: value, expected,
             fixExample: meta.fixExample ?? `{ "${meta.field}": ${Math.trunc(exampleNumber(min, max))} }`,
             hint: 'Use Math.trunc() or Math.round() before passing the value if the source is fractional.',
         });
@@ -90,7 +95,7 @@ export function assertNonEmptyString(value: unknown, maxLen: number, meta: Field
     const expected = `non-blank string of at most ${maxLen} UTF-8 bytes`;
     if (typeof value !== 'string' || value.trim().length === 0 || new TextEncoder().encode(value).byteLength > maxLen) {
         raise('INVALID_ARGUMENT', meta, {
-            message: `${meta.field} must be a ${expected}; received ${receivedText(value)}`, received: value, expected,
+            message: `${meta.field} must be a ${expected}; received ${receivedText(value, meta)}`, received: value, expected,
             fixExample: meta.fixExample ?? `{ "${meta.field}": "<value>" }`,
             hint: typeof value === 'string' && value.trim().length > 0 ? 'The string exceeds the byte budget; trim it first.' : 'Whitespace-only strings are treated as empty.',
         });
@@ -101,7 +106,7 @@ export function assertOneOf<T>(value: unknown, allowed: readonly T[], meta: Fiel
     if (!allowed.includes(value as T)) {
         const suggestion = typeof value === 'string' ? suggestField(value, allowed.filter((item) => typeof item === 'string').map(String)) : null;
         raise('INVALID_ARGUMENT', meta, {
-            message: `${meta.field} must be one of ${JSON.stringify(allowed)}; received ${receivedText(value)}`, received: value, expected: allowed,
+            message: `${meta.field} must be one of ${JSON.stringify(allowed)}; received ${receivedText(value, meta)}`, received: value, expected: allowed,
             fixExample: meta.fixExample ?? `{ "${meta.field}": ${JSON.stringify(allowed[0])} }`,
             hint: suggestion === null ? 'No close match among the allowed values.' : `Did you mean "${suggestion}"?`,
         });
@@ -111,7 +116,7 @@ export function assertOneOf<T>(value: unknown, allowed: readonly T[], meta: Fiel
 export function assertMonotonicNonDecreasing(values: unknown, meta: FieldMeta): asserts values is readonly number[] {
     if (!Array.isArray(values)) {
         raise('INVALID_ARGUMENT', meta, {
-            message: `${meta.field} must be an array of finite numbers; received ${receivedText(values)}`, received: values,
+            message: `${meta.field} must be an array of finite numbers; received ${receivedText(values, meta)}`, received: values,
             expected: 'array of finite numbers', fixExample: meta.fixExample ?? `{ "${meta.field}": [0, 1] }`,
         });
     }
@@ -119,17 +124,19 @@ export function assertMonotonicNonDecreasing(values: unknown, meta: FieldMeta): 
         const current = values[index] as unknown;
         if (typeof current !== 'number' || !Number.isFinite(current)) {
             raise('INVALID_ARGUMENT', meta, {
-                message: `${meta.field}[${index}] must be a finite number; received ${receivedText(current)}`, received: current,
+                message: `${meta.field}[${index}] must be a finite number; received ${receivedText(current, meta)}`, received: current,
                 expected: 'finite number', fixExample: meta.fixExample ?? `{ "${meta.field}": [0, 1] }`,
             });
         }
         const previous = index === 0 ? current : (values[index - 1] as number);
         if (current < previous) {
+            const sensitive = isSensitiveFieldPath(meta.field, meta.path);
             throw new FoliaContractError({
                 code: 'INVALID_ARGUMENT', field: `${meta.field}[${index}]`,
                 path: joinPointer(meta.path ?? joinPointer('', meta.field), index),
-                message: `${meta.field}[${index}] breaks monotonic non-decreasing order`, received: current, expected: `>= ${previous}`,
-                fixExample: meta.fixExample ?? `{ "${meta.field}": [${previous}, ${current}] }`,
+                message: `${meta.field}[${index}] breaks monotonic non-decreasing order`, received: current,
+                expected: sensitive ? 'monotonic non-decreasing numbers' : `>= ${previous}`,
+                fixExample: meta.fixExample ?? (sensitive ? `{ "${meta.field}": "[REDACTED]" }` : `{ "${meta.field}": [${previous}, ${current}] }`),
                 hint: 'Timelines and offsets must never move backwards.',
                 recovery: meta.recovery ?? 'Sort the sequence or fix the producer that emitted a backwards step.',
             });
@@ -221,9 +228,10 @@ export function safeJsonParse(raw: unknown, options: SafeJsonParseOptions = {}):
     const maxDepth = options.maxDepth ?? 32;
     const path = options.path ?? '';
     if (typeof raw !== 'string') {
+        const rawPath = joinPointer(path, 'raw');
         throw new FoliaContractError({
-            code: 'INVALID_ARGUMENT', field: 'raw', path: joinPointer(path, 'raw'),
-            message: `safeJsonParse expects a string; received ${receivedText(raw)}`, received: raw, expected: 'string containing JSON',
+            code: 'INVALID_ARGUMENT', field: 'raw', path: rawPath,
+            message: `safeJsonParse expects a string; received ${receivedText(raw, { field: 'raw', path: rawPath })}`, received: raw, expected: 'string containing JSON',
             fixExample: 'safeJsonParse(JSON.stringify(payload))', hint: 'Pass the raw body as text; do not pre-parse it.',
             recovery: 'Fix the caller to hand over the untouched body.',
         });

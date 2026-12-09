@@ -18,6 +18,7 @@ import {
     createFlightRecorder,
     createTraceId,
     isPlainObject,
+    isSensitiveFieldPath,
     isSensitiveKey,
     isUnsafeKey,
     levenshtein,
@@ -300,6 +301,111 @@ describe('credential redaction: zero plaintext leak across log and error paths',
                 expect(errorJson).not.toContain(secret);
             }
         }
+    });
+
+    it('matches sensitive segments across field and nested path delimiters', () => {
+        expect(isSensitiveFieldPath('password')).toBe(true);
+        expect(isSensitiveFieldPath('value', 'auth.token')).toBe(true);
+        expect(isSensitiveFieldPath('value', '/headers/cookie')).toBe(true);
+        expect(isSensitiveFieldPath('value', 'headers["authorization"]')).toBe(true);
+        expect(isSensitiveFieldPath('value', "items[0]['api_key']")).toBe(true);
+        expect(isSensitiveFieldPath('phone', '/user/phone')).toBe(false);
+        expect(isSensitiveFieldPath(null, undefined)).toBe(false);
+    });
+
+    it('redacts sensitive validation failures across registry invoke, recorder, sink and error serialization', async () => {
+        const sunk: unknown[] = [];
+        const recorder = createFlightRecorder({ capacity: 16, sink: (entry) => sunk.push(entry) });
+        const registry = createContractRegistry();
+        registry.register<{ password: string; auth?: { token: string } }, { ok: boolean }>({
+            name: 'auth.login',
+            safety: ['readOnly'],
+            validate: (input) => {
+                const body = input as { password: unknown; auth?: { token: unknown } };
+                assertNonEmptyString(body.password, 8, { field: 'password' });
+                if (body.auth !== undefined) {
+                    assertNonEmptyString(body.auth.token, 8, { field: 'token', path: 'auth.token' });
+                }
+                return body as { password: string; auth?: { token: string } };
+            },
+            handler: () => ({ ok: true }),
+        });
+
+        const passwordSecret = 'pw_secret_too_long_value';
+        const passwordErr = await captureAsync(registry.invoke('auth.login', { password: passwordSecret }, { recorder }));
+        expect(passwordErr.message).not.toContain(passwordSecret);
+        expect(passwordErr.message).toContain('[REDACTED]');
+        expect(passwordErr.toJSON().received).toBe('[REDACTED]');
+        expect(JSON.stringify(passwordErr.toJSON())).not.toContain(passwordSecret);
+
+        const nestedSecret = 'tok_nested_secret_too_long';
+        const nestedErr = await captureAsync(registry.invoke('auth.login', { password: 'ok', auth: { token: nestedSecret } }, { recorder }));
+        expect(nestedErr.message).not.toContain(nestedSecret);
+        expect(nestedErr.message).toContain('[REDACTED]');
+        expect(nestedErr.toJSON().received).toBe('[REDACTED]');
+        expect(JSON.stringify(nestedErr.toJSON())).not.toContain(nestedSecret);
+
+        const dumped = JSON.stringify(recorder.dumpRecent());
+        const sunkText = JSON.stringify(sunk);
+        expect(sunk.length).toBeGreaterThanOrEqual(2);
+        for (const secret of [passwordSecret, nestedSecret]) {
+            expect(dumped).not.toContain(secret);
+            expect(sunkText).not.toContain(secret);
+            for (const entry of sunk) expect(JSON.stringify(entry)).not.toContain(secret);
+        }
+    });
+
+    it('redacts received on FoliaContractError.toJSON whenever field or path is sensitive', () => {
+        const stringError = new FoliaContractError({
+            code: 'INVALID_ARGUMENT',
+            field: 'token',
+            path: 'headers.cookie',
+            received: 'tok_raw_998877',
+            message: 'invalid token',
+        });
+        expect(stringError.toJSON().received).toBe('[REDACTED]');
+        expect(JSON.stringify(stringError.toJSON())).not.toContain('tok_raw_998877');
+
+        const numberError = new FoliaContractError({
+            code: 'INVALID_ARGUMENT',
+            field: 'value',
+            path: 'headers.cookie',
+            received: 99887766,
+            message: 'invalid cookie',
+        });
+        expect(numberError.toJSON().received).toBe('[REDACTED]');
+        expect(JSON.stringify(numberError.toJSON())).not.toContain('99887766');
+
+        const objectError = new FoliaContractError({
+            code: 'INVALID_ARGUMENT',
+            field: 'secret',
+            path: '/auth/secret',
+            received: { raw: 'obj_secret_value' },
+            message: 'invalid secret',
+        });
+        expect(objectError.toJSON().received).toBe('[REDACTED]');
+        expect(JSON.stringify(objectError.toJSON())).not.toContain('obj_secret_value');
+    });
+
+    it('redacts non-string sensitive values in FoliaContractError preview and FlightRecorder snapshots', () => {
+        const sunk: unknown[] = [];
+        const recorder = createFlightRecorder({ capacity: 8, sink: (entry) => sunk.push(entry) });
+        const error = new FoliaContractError({
+            code: 'INVALID_ARGUMENT',
+            field: 'payload',
+            received: { password: 123456789 },
+        });
+        const errorJson = JSON.stringify(error.toJSON());
+        expect(errorJson).not.toContain('123456789');
+        expect(String(error.toJSON().received)).toContain('[REDACTED]');
+
+        recorder.record({ module: 'auth', event: 'login', state_before: { password: 123456789 } });
+        const dumped = JSON.stringify(recorder.dumpRecent());
+        const sunkJson = JSON.stringify(sunk);
+        expect(dumped).not.toContain('123456789');
+        expect(sunkJson).not.toContain('123456789');
+        expect(dumped).toContain('[REDACTED]');
+        expect(sunkJson).toContain('[REDACTED]');
     });
 });
 

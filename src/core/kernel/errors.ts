@@ -58,6 +58,19 @@ export function isSensitiveKey(key: string): boolean {
     return SENSITIVE_KEY_WORDS.some((word) => lower.includes(word));
 }
 
+const FIELD_PATH_SEGMENT_PATTERN = /[.[\]/'"]+/;
+
+// 字段与路径敏感判定：按路径分隔符拆段后复用敏感键匹配，任一段命中即视为敏感。
+export function isSensitiveFieldPath(field?: string | null, path?: string | null): boolean {
+    for (const candidate of [field, path]) {
+        if (typeof candidate !== 'string' || candidate.length === 0) continue;
+        for (const segment of candidate.split(FIELD_PATH_SEGMENT_PATTERN)) {
+            if (segment.length > 0 && isSensitiveKey(segment)) return true;
+        }
+    }
+    return false;
+}
+
 const AUTH_SCHEME_PATTERN = /\b(Authorization\s*:\s*)?(Bearer|Basic)\s+[A-Za-z0-9_.~+/=-]+/gi;
 const COOKIE_HEADER_PATTERN = /\b(Set-Cookie|Cookie)\s*:\s*("(?:\\.|[^"\\])*"|[^\r\n]*)/gi;
 const JSON_PAIR_PATTERN = /"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
@@ -168,7 +181,7 @@ export class FoliaContractError extends Error {
             message: truncate(redactSensitiveText(this.message), MAX_MESSAGE),
             field: this.field,
             path: this.path,
-            received: previewValue(this.received),
+            received: isSensitiveFieldPath(this.field, this.path) ? '[REDACTED]' : previewValue(this.received),
             expected: previewValue(this.expected),
             fixExample: this.fixExample === null ? null : truncate(redactSensitiveText(this.fixExample), MAX_MESSAGE),
             hint: this.hint === null ? null : truncate(redactSensitiveText(this.hint), MAX_MESSAGE),
@@ -236,7 +249,11 @@ export function toFoliaError(error: unknown, fallback: FoliaErrorFallback = {}):
             cause: error,
         });
     }
-    const rendered = typeof error === 'string' ? `Non-Error thrown: ${truncate(redactSensitiveText(error), MAX_PREVIEW)}` : `Non-Error thrown: ${String(previewValue(error))}`;
+    const rendered = isSensitiveFieldPath(fallback.field, fallback.path)
+        ? 'Non-Error thrown: [REDACTED]'
+        : typeof error === 'string'
+            ? `Non-Error thrown: ${truncate(redactSensitiveText(error), MAX_PREVIEW)}`
+            : `Non-Error thrown: ${String(previewValue(error))}`;
     return new FoliaContractError({
         code,
         field: fallback.field,
