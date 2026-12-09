@@ -21,7 +21,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..',
  * 那时把这一行删掉。
  */
 const TABLE_PLACES: [string[], string][] = [
-    [['electron/main.cjs'], 'mainLocale'],
+    [['electron/mainLocale.cjs'], 'mainLocale'],
     [['electron/modSystem/approval.cjs'], 'TRUST_DIALOG_LOCALE'],
     [['electron/modSystem/safeStart.cjs'], 'SAFE_START_LOCALE'],
     [['sources/spotify/main/signIn.cjs'], 'PAGE_TEXT'],

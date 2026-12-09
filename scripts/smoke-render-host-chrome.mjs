@@ -66,7 +66,13 @@ function pageScript() {
         `  host.resize(${CANVAS_SIZE}, ${CANVAS_SIZE}, 1);`,
         '  return { canvas, host };',
         '};',
-        'const withTimeout = (promise, ms) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))]);',
+        'const withTimeout = (promise, ms) => new Promise((resolve, reject) => {',
+        '  const timer = setTimeout(() => reject(new Error("timeout")), ms);',
+        '  promise.then(',
+        '    (value) => { clearTimeout(timer); resolve(value); },',
+        '    (error) => { clearTimeout(timer); reject(error); },',
+        '  );',
+        '});',
         'const checkWebgl2 = () => {',
         '  const { canvas, host } = makeHost();',
         '  const a = readFrame(canvas, host, 210);',
@@ -119,11 +125,13 @@ function pageScript() {
         '  const backend = createWebGpuBackend({ device });',
         '  backend.init(canvas, machiEffect, slab);',
         `  backend.resize(${CANVAS_SIZE}, ${CANVAS_SIZE}, 1);`,
+        '  slab.applyBatch({ rms: 0.5, spectralFlux: 0.25, beatPhase: 0.5, visualGain: 1.2, lyricBreath: 0.4, hueShift: 210, ringCount: 5, glowIntensity: 0.6 });',
+        '  backend.render(slab);',
         '  backend.dispose();',
         '  const stats = backend.getResourceStats();',
         "  let vendor = 'unknown', architecture = 'unknown';",
         '  try { vendor = adapter.info ? String(adapter.info.vendor) : vendor; architecture = adapter.info ? String(adapter.info.architecture) : architecture; } catch {}',
-        '  return { pass: stats.live === 0, adapter: { vendor, architecture }, resourceStats: stats };',
+        '  return { pass: stats.live === 0 && stats.created === stats.released, rendered: true, adapter: { vendor, architecture }, resourceStats: stats };',
         '};',
         'const checkRuntime = () => {',
         '  const { host } = makeHost();',
@@ -179,12 +187,23 @@ function connectCdp(webSocketDebuggerUrl) {
         const pending = new Map();
         const listeners = new Map();
         let nextId = 1;
+        const failPending = (error) => {
+            const entries = [...pending.values()];
+            pending.clear();
+            for (const entry of entries) entry.rej(error);
+        };
         socket.addEventListener('open', () => resolve({
-            send(method, params = {}) {
+            send(method, params = {}, timeoutMs = TIMEOUT_MS) {
                 return new Promise((res, rej) => {
                     const id = nextId;
                     nextId += 1;
-                    pending.set(id, { res, rej });
+                    const timer = setTimeout(() => {
+                        if (pending.delete(id)) rej(new Error(`CDP send timeout: ${method}`));
+                    }, timeoutMs);
+                    pending.set(id, {
+                        res: (value) => { clearTimeout(timer); res(value); },
+                        rej: (error) => { clearTimeout(timer); rej(error); },
+                    });
                     socket.send(JSON.stringify({ id, method, params }));
                 });
             },
@@ -201,7 +220,11 @@ function connectCdp(webSocketDebuggerUrl) {
                 for (const handler of listeners.get(message.method) ?? []) handler(message.params);
             }
         });
-        socket.addEventListener('error', () => reject(new Error('CDP websocket error')));
+        socket.addEventListener('close', () => failPending(new Error('CDP websocket closed')));
+        socket.addEventListener('error', () => {
+            failPending(new Error('CDP websocket error'));
+            reject(new Error('CDP websocket error'));
+        });
     });
 }
 
@@ -240,8 +263,10 @@ async function findPageTarget(port) {
 async function pollResult(client) {
     const deadline = Date.now() + TIMEOUT_MS;
     for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error(`smoke result timeout after ${TIMEOUT_MS}ms`);
         try {
-            const response = await client.send('Runtime.evaluate', { expression: 'window.__SMOKE_RESULT__ || null', returnByValue: true });
+            const response = await client.send('Runtime.evaluate', { expression: 'window.__SMOKE_RESULT__ || null', returnByValue: true }, remaining);
             if (response?.result?.value) return JSON.parse(response.result.value);
         } catch {
             // 导航期间执行上下文尚未就绪。
