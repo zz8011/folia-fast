@@ -96,6 +96,7 @@ const { discoverUpdateVersion, settleWithin } = require('./updateCheckMirrors.cj
 const { createUpdateDownloadPhase } = require('./updateDownloadPhase.cjs');
 const { createSourcePruneLimit, resolveCacheLimit, selectEvictions, sourceCacheEntries, sourceCacheEntryOf } = require('./audioCachePrune.cjs');
 const { removeAudioCacheFileOfSize } = require('./audioCacheRemove.cjs');
+const { createMediaCacheStore } = require('./mediaCacheStore.cjs');
 const { createAnalysisHost } = require('./analysis/host.cjs');
 const { createAcousticsHost } = require('./acoustics/host.cjs');
 const { steamAudioLibraryPath } = require('./acoustics/phonon.cjs');
@@ -119,6 +120,7 @@ const { createPipewireProbe, collectOwnPids } = require('./hifi/pipewireProbe.cj
 const { createApprovedMpvPathStore, isReservedHifiSettingKey } = require('./hifi/approvedMpvPath.cjs');
 const { registerMprisIpc } = require('./hifi/mpris/mprisIpc.cjs');
 const { sanitizeDualTheme: sanitizeGeneratedDualTheme } = require('../shared/themeSanitizer.cjs');
+const { THEME_JSON_SCHEMA, THEME_JSON_SCHEMA_NAME, THEME_MAX_OUTPUT_TOKENS, buildThemeSourcePrompt, buildThemeSystemPrompt, getGeminiResponseSchema } = require('./themePrompt.cjs');
 const {
   aiProviderLabel,
   runAiConnectionTest,
@@ -291,6 +293,31 @@ if (communityModsMigrated !== null) {
 // Before ready: the GPU process reads its switches when it starts.
 const gpuPreferenceApplied = applyGpuPreference({ app, store });
 const readActiveGpu = createActiveGpuReader(app);
+// 媒体缓存：原始音频和封面落在各自的缓存目录，转码文件、音源模组自留的缓存和它们共用一份清理预算。
+// 先于转码服务装配，因为转码每写完一份缓存就要按这份预算清理（下面的 onCacheWrite）。
+const {
+  pruneMediaCache, noteMediaCacheLimit, pruneMediaCacheForSource,
+  hasAudioCacheEntry, readAudioCacheEntry, writeAudioCacheEntry,
+  getAudioCacheUsageBytes, getAudioCacheStats, clearAudioCacheDirectory,
+  readCoverCacheEntry, writeCoverCacheEntry, removeCoverCacheEntry,
+  getCoverCacheUsageBytes, clearCoverCacheDirectory,
+} = createMediaCacheStore({
+  fs,
+  path,
+  getAudioCacheDirectory,
+  getAudioCachePaths,
+  getCoverCacheDirectory,
+  getCoverCachePaths,
+  getTranscodeCacheEntries: () => transcodeService.listCacheEntries(),
+  getPinnedTranscodeCacheKeys: () => transcodeService.getPinnedCacheKeys(),
+  removeTranscodeCacheEntry: (name) => transcodeService.removeCacheEntry(name),
+  clearTranscodeCache: () => transcodeService.clearCache(),
+  // 音源模组系统到 app ready 才建，那之前没有这一类缓存。
+  getSourceCacheEntries: () => (modSystem ? modSystem.sourceCaches.list() : []),
+  removeSourceCacheEntry: (modId, id) => modSystem?.sourceCaches.remove(modId, id),
+  clearSourceCaches: () => modSystem?.sourceCaches.clear(),
+  createSourcePruneLimit, resolveCacheLimit, selectEvictions, sourceCacheEntries, sourceCacheEntryOf,
+});
 const transcodeService = createTranscodeService({
   app,
   protocol,
@@ -4235,492 +4262,6 @@ function scheduleStartupUpdateCheck() {
       });
     });
   }, 4500);
-}
-
-function getGeminiResponseSchema() {
-  return {
-    type: 'OBJECT',
-    properties: {
-      light: {
-        type: 'OBJECT',
-        description: 'Theme optimized for light/daylight mode',
-        properties: {
-          name: { type: 'STRING', description: 'A creative name for this light theme in Chinese, strictly limited to 10 characters or less' },
-          description: { type: 'STRING', description: 'A creative 1-sentence description of the mood or visual concept in Chinese, strictly limited to 15 to 30 Chinese characters' },
-          backgroundColor: { type: 'STRING', description: 'Hex code for light background (whites, creams, pastels)' },
-          primaryColor: { type: 'STRING', description: 'Hex code for main text (dark color for contrast)' },
-          accentColor: { type: 'STRING', description: 'Hex code for highlighted text/effects' },
-          secondaryColor: { type: 'STRING', description: 'Hex code for secondary elements (must contrast with light bg)' },
-          wordColors: {
-            type: 'ARRAY',
-            description: 'List of exact emotional standalone words from the source text and their specific colors; Latin-script words must not contain punctuation or spaces',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                word: { type: 'STRING' },
-                color: { type: 'STRING' },
-              },
-              required: ['word', 'color'],
-            },
-          },
-          lyricsIcons: {
-            type: 'ARRAY',
-            description: 'List of Lucide icon names related to the source text',
-            items: { type: 'STRING' }
-          },
-        },
-        required: ['name', 'backgroundColor', 'primaryColor', 'accentColor', 'secondaryColor'],
-      },
-      dark: {
-        type: 'OBJECT',
-        description: 'Theme optimized for dark/midnight mode',
-        properties: {
-          name: { type: 'STRING', description: 'A creative name for this dark theme in Chinese, strictly limited to 10 characters or less' },
-          description: { type: 'STRING', description: 'A creative 1-sentence description of the mood or visual concept in Chinese, strictly limited to 15 to 30 Chinese characters' },
-          backgroundColor: { type: 'STRING', description: 'Hex code for dark background (deep colors)' },
-          primaryColor: { type: 'STRING', description: 'Hex code for main text (light color for contrast)' },
-          accentColor: { type: 'STRING', description: 'Hex code for highlighted text/effects' },
-          secondaryColor: { type: 'STRING', description: 'Hex code for secondary elements (must contrast with dark bg)' },
-          wordColors: {
-            type: 'ARRAY',
-            description: 'List of exact emotional standalone words from the source text and their specific colors; Latin-script words must not contain punctuation or spaces',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                word: { type: 'STRING' },
-                color: { type: 'STRING' },
-              },
-              required: ['word', 'color'],
-            },
-          },
-          lyricsIcons: {
-            type: 'ARRAY',
-            description: 'List of Lucide icon names related to the source text',
-            items: { type: 'STRING' }
-          },
-        },
-        required: ['name', 'backgroundColor', 'primaryColor', 'accentColor', 'secondaryColor'],
-      },
-    },
-    required: ['light', 'dark'],
-  };
-}
-
-const THEME_JSON_SCHEMA_NAME = 'dual_theme';
-// What the theme's answer needs. Attempts that cannot switch reasoning off get room for it on top
-// (shared/ai/aiTasks.mjs), so this no longer depends on the provider.
-const THEME_MAX_OUTPUT_TOKENS = 8192;
-const THEME_JSON_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    light: {
-      type: 'object',
-      additionalProperties: false,
-      description: 'Theme optimized for light/daylight mode',
-      properties: {
-        name: { type: 'string', description: 'A creative name for this light theme in Chinese, strictly limited to 10 characters or less' },
-        description: { type: 'string', description: 'A creative 1-sentence description of the mood or visual concept in Chinese, strictly limited to 15 to 30 Chinese characters' },
-        backgroundColor: { type: 'string', description: 'Hex code for light background' },
-        primaryColor: { type: 'string', description: 'Hex code for main text (dark)' },
-        accentColor: { type: 'string', description: 'Hex code for highlighted text/effects' },
-        secondaryColor: { type: 'string', description: 'Hex code for secondary elements' },
-        wordColors: {
-          type: 'array',
-          description: 'List of exact emotional standalone words from the source text and their specific colors; Latin-script words must not contain punctuation or spaces',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              word: { type: 'string' },
-              color: { type: 'string' },
-            },
-            required: ['word', 'color'],
-          },
-        },
-        lyricsIcons: {
-          type: 'array',
-          description: 'List of Lucide icon names related to the source text',
-          items: { type: 'string' }
-        },
-      },
-      required: ['name', 'description', 'backgroundColor', 'primaryColor', 'accentColor', 'secondaryColor', 'wordColors', 'lyricsIcons'],
-    },
-    dark: {
-      type: 'object',
-      additionalProperties: false,
-      description: 'Theme optimized for dark/midnight mode',
-      properties: {
-        name: { type: 'string', description: 'A creative name for this dark theme in Chinese, strictly limited to 10 characters or less' },
-        description: { type: 'string', description: 'A creative 1-sentence description of the mood or visual concept in Chinese, strictly limited to 15 to 30 Chinese characters' },
-        backgroundColor: { type: 'string', description: 'Hex code for dark background' },
-        primaryColor: { type: 'string', description: 'Hex code for main text (light)' },
-        accentColor: { type: 'string', description: 'Hex code for highlighted text/effects' },
-        secondaryColor: { type: 'string', description: 'Hex code for secondary elements' },
-        wordColors: {
-          type: 'array',
-          description: 'List of exact emotional standalone words from the source text and their specific colors; Latin-script words must not contain punctuation or spaces',
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              word: { type: 'string' },
-              color: { type: 'string' },
-            },
-            required: ['word', 'color'],
-          },
-        },
-        lyricsIcons: {
-          type: 'array',
-          description: 'List of Lucide icon names related to the source text',
-          items: { type: 'string' }
-        },
-      },
-      required: ['name', 'description', 'backgroundColor', 'primaryColor', 'accentColor', 'secondaryColor', 'wordColors', 'lyricsIcons'],
-    },
-  },
-  required: ['light', 'dark'],
-};
-
-function buildThemeSystemPrompt(includeSchemaText = false) {
-  const instructionPrompt = `Analyze the mood of the provided song source text and generate TWO visual theme configurations for a music player - one for LIGHT mode and one for DARK mode.
-
-DUAL THEME REQUIREMENTS:
-1. Generate TWO complete themes: one optimized for LIGHT/DAYLIGHT mode, one for DARK/MIDNIGHT mode.
-2. Both themes should capture the SAME emotional essence of the source text, but with appropriate color palettes for their respective modes.
-3. The theme names must be in Chinese and strictly limited to 10 characters or less. They should reflect both the mood AND the mode (e.g., "忧郁破晓" for light, "忧郁子夜" for dark).
-4. The theme description must be a brief, emotional sentence in Chinese (strictly limited to 15 to 30 Chinese characters) reflecting a stream-of-consciousness style with youth and literary characteristics, capturing a listener's immediate emotional reaction to this song. Do not write formal analytical text. Must be written from a first-person listener perspective.
-   GUIDELINES FOR THE EXPRESSIVE STYLE:
-   - Stream of Consciousness & Literary Vibe: Emphasize poetic, reflective, or introspective thoughts (e.g., emotional connection, existential thoughts, quiet solitude).
-   - Youth & Nostalgia: Associate the mood with nostalgic memories of youth, dreams, seasons, or romantic longing.
-   - Spatial & Situational Synesthesia: Translate the music's vibe into a vivid situation, atmosphere, weather, or imagery (e.g., summer breeze, starry sky, quiet room).
-   Examples for reference: "戴上耳机的那一刻，喧嚣的世界瞬间消失了。", "然后，这份爱编织了太阳和所有星星", "你的世界，也包括我在内吗？", "微醺的夏夜吹拂过一阵海风。", "青春是一种眺望的姿态！", "仿佛回到了那个满是汽水味和单车后座的夏天。"。
-
-SOURCE MODE:
-1. If 'Pure instrumental' is yes, the source text below is the song title of a pure instrumental track, not lyrics.
-2. If 'Pure instrumental' is no, the source text below is a lyrics snippet.
-3. Base your mood inference only on the provided source text.
-
-COLOR & THEME GENERATION WORKFLOW:
-1. First, identify 10-20 key emotional standalone words from the source text that represent the core mood and atmosphere of the song.
-2. Assign a specific, representative color to each of these key emotional standalone words under 'wordColors'.
-3. Based on the emotional direction and colors of these identified words, construct the overall color palettes (backgroundColor, primaryColor, secondaryColor, accentColor) for the light and dark themes.
-4. Coordinated Colors: The colors assigned in 'wordColors' must be designed in coordination and harmony with the overall color schemes of the themes.
-
-LIGHT THEME RULES:
-- Use LIGHT backgrounds. Avoid defaulting to pure white background for every light theme. Generate diverse and rich light-colored backgrounds (e.g., warm creams, soft pastel blues, pale sage greens, gentle peach, warm sands, pale lavenders) that directly match the song's mood.
-- Ensure text/icons are dark enough for contrast, but avoid defaulting to pure black (#000000). Generate a very dark tone that coordinates with the background color's hue (e.g., deep navy, dark charcoal, dark plum).
-- 'accentColor' must be visible against the light background.
-
-DARK THEME RULES:
-- Use DARK backgrounds. Avoid generic pure black backgrounds; use rich, diverse dark colors (e.g., deep midnight blue, dark forest green, charcoal gray, dark plum, deep chocolate, burgundy) matching the song's mood.
-- Ensure text/icons are light enough for contrast, but avoid defaulting to pure white (#ffffff). Generate a very bright, soft tone that coordinates with the background color's hue (e.g., soft sky blue, pale mint green, light warm cream).
-- 'accentColor' must contrast with the dark background and should be creatively derived from the song's specific mood (e.g., soft blues, mint greens, warm corals, lavender, pale gold) rather than defaulting to generic bright yellow.
-
-SHARED RULES FOR BOTH THEMES:
-1. 'secondaryColor': MUST have sufficient contrast against 'backgroundColor'.
-2. 'wordColors' and 'lyricsIcons' should be the SAME for both themes (they represent the source text's meaning).
-
-IMPORTANT for 'wordColors':
-1. Extract 10-20 emotional standalone words. For Latin-script text, each 'word' MUST be one complete word only, not a phrase.
-2. CRITICAL: Do NOT include punctuation, apostrophes, curly quotes, hyphens, or spaces in Latin-script 'word' values. Use clean whole words like "train", "gone", "hidden", "cities"; do NOT return "train’s gone", "well-hidden", "set me free", or "shun the light".
-3. Avoid function words such as articles, prepositions, pronouns, particles, and auxiliaries (for example: the, a, an, to, me, and, of, in, on).
-4. For CJK lyrics, short meaningful semantic terms may contain multiple CJK characters, but do not select single particles unless they are emotionally meaningful.
-5. The 'word' field MUST match text from the source snippet after removing surrounding punctuation. If the pure-instrumental title is very short, using the exact full title as a phrase is allowed.
-
-IMPORTANT for 'lyricsIcons':
-1. Identify 3-5 visual concepts/objects mentioned in or strongly implied by the source text.
-2. Return them as valid Lucide React icon names (PascalCase).`;
-
-  const schemaPrompt = includeSchemaText ? `
-Response MUST be a valid JSON object. Do not include markdown formatting like \`\`\`json. Just the raw JSON.
-
-JSON Schema:
-${JSON.stringify(THEME_JSON_SCHEMA, null, 2)}` : '';
-
-  return `${instructionPrompt}${schemaPrompt}`;
-}
-
-function buildThemeSourcePrompt(snippet, isPureMusic, songTitle) {
-  return `Pure instrumental: ${isPureMusic ? 'yes' : 'no'}
-${isPureMusic && songTitle ? `Song title: ${songTitle}\n` : ''}Source snippet:
-${snippet}`;
-}
-
-const fsp = fs.promises;
-
-async function ensureAudioCacheDirectory() {
-  await fsp.mkdir(getAudioCacheDirectory(), { recursive: true });
-}
-
-async function hasAudioCacheEntry(cacheKey) {
-  const { dataPath } = getAudioCachePaths(cacheKey);
-
-  try {
-    await fsp.access(dataPath, fs.constants.F_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function readAudioCacheEntry(cacheKey) {
-  const { dataPath, metaPath } = getAudioCachePaths(cacheKey);
-
-  try {
-    const [dataBuffer, rawMeta] = await Promise.all([
-      fsp.readFile(dataPath),
-      fsp.readFile(metaPath, 'utf-8').catch(() => null),
-    ]);
-
-    // Mark it as recently used, so pruning evicts by last play rather than by first download.
-    // Access time would say this without a write, but Windows ships with atime updates off, so
-    // the only field that survives a round trip is the one we set ourselves.
-    const now = new Date();
-    fsp.utimes(dataPath, now, now).catch(() => {});
-
-    let mimeType = 'audio/mpeg';
-    if (rawMeta) {
-      try {
-        const parsedMeta = JSON.parse(rawMeta);
-        if (typeof parsedMeta.mimeType === 'string' && parsedMeta.mimeType.trim()) {
-          mimeType = parsedMeta.mimeType;
-        }
-      } catch {
-        // Ignore malformed metadata and keep the default content type.
-      }
-    }
-
-    return {
-      found: true,
-      data: dataBuffer,
-      mimeType,
-    };
-  } catch {
-    return {
-      found: false,
-      data: null,
-      mimeType: null,
-    };
-  }
-}
-
-/**
- * Lists original cached files for shared pruning and storage statistics.
- */
-async function listAudioCacheEntries() {
-  const audioDirectory = getAudioCacheDirectory();
-  try {
-    const names = (await fsp.readdir(audioDirectory)).filter((name) => name.endsWith('.bin'));
-    return Promise.all(names.map(async (name) => {
-      const stat = await fsp.stat(path.join(audioDirectory, name));
-      return { name, size: stat.size, usedAt: stat.mtimeMs };
-    }));
-  } catch {
-    return [];
-  }
-}
-
-async function removeAudioCacheEntry(name) {
-  if (!/^[a-zA-Z0-9_-]+\.bin$/.test(String(name || ''))) return;
-  const base = path.join(getAudioCacheDirectory(), name.replace(/\.bin$/, ''));
-  await Promise.allSettled([
-    fsp.rm(`${base}.bin`, { force: true }),
-    fsp.rm(`${base}.json`, { force: true }),
-  ]);
-}
-
-/** Every file the media-cache budget counts: original audio, transcodes, and source mods' own. */
-async function listMediaCacheEntries() {
-  const [audioEntries, transcodeEntries, sourceEntries] = await Promise.all([
-    listAudioCacheEntries(),
-    transcodeService.listCacheEntries(),
-    // What the running source mods keep in caches of their own (api.cache.provideEntries): one budget with the rest.
-    modSystem ? modSystem.sourceCaches.list() : [],
-  ]);
-  return [
-    ...audioEntries.map(entry => ({ ...entry, name: `audio:${entry.name}` })),
-    ...transcodeEntries.map(entry => ({ ...entry, name: `transcode:${entry.name}` })),
-    ...sourceCacheEntries(sourceEntries),
-  ];
-}
-
-/*
- * The media cache limit the main window last named, and a source mod's api.cache.requestPrune(limitBytes?) against it
- * (audioCachePrune.cjs createSourcePruneLimit: until the window has named one, a request without a limit is left alone).
- */
-const sourcePruneLimit = createSourcePruneLimit((limitBytes) => pruneMediaCache(limitBytes));
-const noteMediaCacheLimit = sourcePruneLimit.note;
-const pruneMediaCacheForSource = sourcePruneLimit.pruneForSource;
-
-/** Prunes original and transcoded audio and source mods' caches as one media-cache budget. */
-async function pruneMediaCache(limitBytes, protectedTranscodeEntry = null) {
-  const resolvedLimit = resolveCacheLimit(limitBytes);
-  if (resolvedLimit === Infinity) return;
-
-  try {
-    let entries = await listMediaCacheEntries();
-    // Entries the renderer is streaming are unevictable but still spend the budget: a fully
-    // buffered media element stops touching its file, so LRU alone would drop it mid-playback.
-    const protectedNames = new Set(transcodeService.getPinnedCacheKeys().map(key => `transcode:${key}`));
-    if (protectedTranscodeEntry) protectedNames.add(`transcode:${protectedTranscodeEntry.cacheKey}`);
-    const protectedEntries = entries.filter(entry => protectedNames.has(entry.name));
-    let protectedBytes = protectedEntries.reduce((total, entry) => total + entry.size, 0);
-    if (protectedTranscodeEntry && !protectedEntries.some(entry => entry.name === `transcode:${protectedTranscodeEntry.cacheKey}`)) {
-      protectedBytes += protectedTranscodeEntry.size;
-    }
-    entries = entries.filter(entry => !protectedNames.has(entry.name));
-    const effectiveLimit = protectedBytes > 0 ? Math.max(1, resolvedLimit - protectedBytes) : resolvedLimit;
-
-    for (const name of selectEvictions(entries, effectiveLimit)) {
-      if (name.startsWith('audio:')) await removeAudioCacheEntry(name.slice('audio:'.length));
-      else if (name.startsWith('transcode:')) await transcodeService.removeCacheEntry(name.slice('transcode:'.length));
-      else {
-        const sourceEntry = sourceCacheEntryOf(name);
-        if (sourceEntry) await modSystem?.sourceCaches.remove(sourceEntry.modId, sourceEntry.id);
-      }
-    }
-  } catch (error) {
-    console.warn('[AudioCache] Failed to prune media cache directories', error);
-  }
-}
-
-async function writeAudioCacheEntry(cacheKey, data, mimeType, limitBytes) {
-  const { dataPath, metaPath } = getAudioCachePaths(cacheKey);
-  await ensureAudioCacheDirectory();
-
-  const buffer = Buffer.isBuffer(data)
-    ? data
-    : Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
-
-  await Promise.all([
-    fsp.writeFile(dataPath, buffer),
-    fsp.writeFile(metaPath, JSON.stringify({
-      cacheKey,
-      mimeType: mimeType || 'audio/mpeg',
-      size: buffer.byteLength,
-      updatedAt: Date.now(),
-    }), 'utf-8'),
-  ]);
-
-  await pruneMediaCache(limitBytes);
-}
-
-async function getAudioCacheUsageBytes() {
-  try {
-    return (await listMediaCacheEntries()).reduce((total, entry) => total + entry.size, 0);
-  } catch {
-    return 0;
-  }
-}
-
-async function getAudioCacheStats() {
-  try {
-    const entries = await listMediaCacheEntries();
-
-    return {
-      size: entries.reduce((total, entry) => total + entry.size, 0),
-      count: entries.length,
-    };
-  } catch {
-    return {
-      size: 0,
-      count: 0,
-    };
-  }
-}
-
-async function clearAudioCacheDirectory() {
-  try {
-    await Promise.all([
-      fsp.rm(getAudioCacheDirectory(), { recursive: true, force: true }),
-      transcodeService.clearCache(),
-      modSystem?.sourceCaches.clear(),
-    ]);
-  } catch (error) {
-    console.warn('[AudioCache] Failed to clear cache directory', error);
-  }
-}
-
-async function ensureCoverCacheDirectory() {
-  await fsp.mkdir(getCoverCacheDirectory(), { recursive: true });
-}
-
-async function readCoverCacheEntry(cacheKey) {
-  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
-  try {
-    const [dataBuffer, rawMeta] = await Promise.all([
-      fsp.readFile(dataPath),
-      fsp.readFile(metaPath, 'utf-8').catch(() => null),
-    ]);
-    if (dataBuffer.byteLength === 0) {
-      await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
-      return { found: false, data: null, mimeType: null };
-    }
-    try {
-      const parsedMeta = rawMeta ? JSON.parse(rawMeta) : null;
-      const validMeta = parsedMeta
-        && parsedMeta.cacheKey === cacheKey
-        && typeof parsedMeta.mimeType === 'string'
-        && parsedMeta.mimeType.startsWith('image/')
-        && parsedMeta.size === dataBuffer.byteLength;
-      if (!validMeta) throw new Error('Invalid cover cache metadata');
-      return { found: true, data: dataBuffer, mimeType: parsedMeta.mimeType };
-    } catch {
-      await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
-      return { found: false, data: null, mimeType: null };
-    }
-  } catch {
-    return { found: false, data: null, mimeType: null };
-  }
-}
-
-async function writeCoverCacheEntry(cacheKey, data, mimeType) {
-  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
-  await ensureCoverCacheDirectory();
-  const buffer = Buffer.isBuffer(data)
-    ? data
-    : Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
-  if (buffer.byteLength === 0) throw new Error('Cannot persist an empty cover payload');
-  if (typeof mimeType !== 'string' || !mimeType.startsWith('image/')) {
-    throw new Error('Cover cache only accepts image payloads');
-  }
-  await Promise.all([
-    fsp.writeFile(dataPath, buffer),
-    fsp.writeFile(metaPath, JSON.stringify({
-      cacheKey,
-      mimeType: mimeType || 'application/octet-stream',
-      size: buffer.byteLength,
-      updatedAt: Date.now(),
-    }), 'utf-8'),
-  ]);
-}
-
-async function removeCoverCacheEntry(cacheKey) {
-  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
-  await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
-}
-
-async function getCoverCacheUsageBytes() {
-  try {
-    const entries = await fsp.readdir(getCoverCacheDirectory(), { withFileTypes: true });
-    let total = 0;
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.bin')) continue;
-      total += (await fsp.stat(path.join(getCoverCacheDirectory(), entry.name))).size;
-    }
-    return total;
-  } catch {
-    return 0;
-  }
-}
-
-async function clearCoverCacheDirectory() {
-  try {
-    await fsp.rm(getCoverCacheDirectory(), { recursive: true, force: true });
-  } catch (error) {
-    console.warn('[CoverCache] Failed to clear cache directory', error);
-  }
 }
 
 const { createNetworkRecorder } = require('./networkRecorder.cjs');
