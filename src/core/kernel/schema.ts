@@ -64,7 +64,11 @@ function receivedText(value: unknown, meta?: Pick<FieldMeta, 'field' | 'path'>):
     try {
         rendered = String(value);
     } catch {
-        rendered = Object.prototype.toString.call(value);
+        try {
+            rendered = Object.prototype.toString.call(value);
+        } catch {
+            rendered = '[unprintable]';
+        }
     }
     return `${typeof value}(${rendered})`;
 }

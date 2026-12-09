@@ -171,7 +171,7 @@ export function createWebGl2Backend(options: WebGl2BackendOptions = {}): RenderB
     };
     return backend;
 }
-export interface WebGpuBackendOptions { readonly device?: GpuDeviceLike | null; }
+export interface WebGpuBackendOptions { readonly device?: GpuDeviceLike | null; readonly requestDevice?: () => GpuDeviceLike | null | undefined; }
 const WEBGPU_SWAPCHAIN_FORMAT = 'bgra8unorm';
 export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderBackend {
     const counters = createCounters();
@@ -204,8 +204,7 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
         const promise = device?.lost;
         if (!promise || typeof promise.then !== 'function') return;
         let alive = true;
-        unpinLoss = () => { alive = false; counters.listenerRemoved(); };
-        counters.listenerAdded();
+        unpinLoss = () => { alive = false; counters.listenerRemoved(); }; counters.listenerAdded();
         promise.then(() => { if (alive) backend.handleContextLost(); }, () => undefined);
     };
     const backend: RenderBackend = {
@@ -216,7 +215,8 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
             canvas = nextCanvas; effect = nextEffect; slabBytes = nextSlab.byteLength;
             lost = false;
             context = canvas.getContext('webgpu') as GpuCanvasContextLike | null;
-            context?.configure?.({ device, format: WEBGPU_SWAPCHAIN_FORMAT });
+            if (!context) fail('backend.webgpuUnavailable', 'canvas', canvas, 'canvas 必须能提供 webgpu 上下文', '换一个 canvas，或降级到 WebGL2');
+            context.configure?.({ device, format: WEBGPU_SWAPCHAIN_FORMAT });
             watchLoss(); build();
         },
         resize(width, height, dpr) {
@@ -241,7 +241,13 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
             device.queue?.submit?.([command]);
         },
         handleContextLost() { if (!disposed && !lost) { lost = true; releaseAll(); } },
-        handleContextRestored() { if (!disposed && lost) { lost = false; build(); } },
+        handleContextRestored() {
+            if (disposed || !lost) return;
+            const nextDevice = options.requestDevice?.();
+            if (!nextDevice) fail('backend.webgpuLost', 'device', device, 'GPUDevice 已永久失活且无法重建', '提供 options.requestDevice 重新申请设备，或降级到 WebGL2');
+            lost = false; unpinLoss?.(); device = nextDevice;
+            context?.configure?.({ device, format: WEBGPU_SWAPCHAIN_FORMAT }); watchLoss(); build();
+        },
         dispose() {
             if (disposed) return;
             disposed = true; unpinLoss?.(); releaseAll();
@@ -282,6 +288,7 @@ export function createCanvas2dFallbackBackend(options: Canvas2dBackendOptions = 
 }
 export interface RenderHostEnv extends RenderProbeEnv {
     readonly webgpuDevice?: GpuDeviceLike | null;
+    readonly requestDevice?: () => GpuDeviceLike | null | undefined;
     readonly createContext?: (canvas: RenderCanvasLike, kind: 'webgl2' | '2d') => unknown;
 }
 export interface UnifiedRenderHostOptions {
@@ -306,7 +313,7 @@ export interface UnifiedRenderHost {
     dispose(): void;
 }
 function createBackend(backendId: RenderBackendId, env: RenderHostEnv): RenderBackend {
-    if (backendId === 'webgpu') return createWebGpuBackend({ device: env.webgpuDevice ?? null });
+    if (backendId === 'webgpu') return createWebGpuBackend({ device: env.webgpuDevice ?? null, requestDevice: env.requestDevice });
     if (backendId === 'webgl2') return createWebGl2Backend({ createContext: env.createContext ? (canvas) => env.createContext?.(canvas, 'webgl2') : undefined });
     return createCanvas2dFallbackBackend({ createContext: env.createContext ? (canvas) => env.createContext?.(canvas, '2d') : undefined });
 }
@@ -328,32 +335,24 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
     let activeBackendId: RenderBackendId = caps.selectedBackend;
     let disposed = false, timeSec = 0;
     const capsFor = (backendId: RenderBackendId): CapsDescriptor => ({
-        format: caps.format,
-        selectedBackend: backendId,
-        maxTextureSize: caps.maxTextureSize,
-        supportsCompute: backendId === 'webgpu' && caps.supportsCompute,
-        supportsInstancing: backendId !== 'canvas2d' && caps.supportsInstancing,
-        maxDpr: caps.maxDpr,
-        fallbackReason: caps.fallbackReason,
+        format: caps.format, selectedBackend: backendId, maxTextureSize: caps.maxTextureSize,
+        supportsCompute: backendId === 'webgpu' && caps.supportsCompute, supportsInstancing: backendId !== 'canvas2d' && caps.supportsInstancing,
+        maxDpr: caps.maxDpr, fallbackReason: caps.fallbackReason,
     });
     const stats = (): ResourceStats => {
         const current = backend?.getResourceStats() ?? { created: 0, released: 0, live: 0, listenersAdded: 0, listenersRemoved: 0 };
         return {
-            created: totals.created + current.created,
-            released: totals.released + current.released,
+            created: totals.created + current.created, released: totals.released + current.released,
             live: totals.created + current.created - totals.released - current.released,
-            listenersAdded: totals.listenersAdded + current.listenersAdded,
-            listenersRemoved: totals.listenersRemoved + current.listenersRemoved,
+            listenersAdded: totals.listenersAdded + current.listenersAdded, listenersRemoved: totals.listenersRemoved + current.listenersRemoved,
         };
     };
     const retire = (): void => {
         if (!backend) return;
         backend.dispose();
         const current = backend.getResourceStats();
-        totals.created += current.created;
-        totals.released += current.released;
-        totals.listenersAdded += current.listenersAdded;
-        totals.listenersRemoved += current.listenersRemoved;
+        totals.created += current.created; totals.released += current.released;
+        totals.listenersAdded += current.listenersAdded; totals.listenersRemoved += current.listenersRemoved;
         backend = null;
     };
     const alive = (): void => {
@@ -365,7 +364,7 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
     };
     const activate = (id: string): void => {
         let chosen: { effect: EffectDescriptor; slab: UniformSlab; backend: RenderBackend; backendId: RenderBackendId } | null = null;
-        let lastError: unknown = null;
+        let primaryError: unknown = null;
         for (const candidate of BACKEND_FALLBACK_ORDER[caps.selectedBackend]) {
             const candidateBackend = createBackend(candidate, env);
             try {
@@ -376,10 +375,11 @@ export function createUnifiedRenderHost(options: UnifiedRenderHostOptions): Unif
                 break;
             } catch (error) {
                 candidateBackend.dispose();
-                lastError = error;
+                // 次级候选的「不可用」不能覆盖主候选的根因（如坏 GLSL），只保留第一个实质错误。
+                if (primaryError === null || (((primaryError as { code?: string } | null)?.code ?? '').endsWith('Unavailable') && !((error as { code?: string } | null)?.code ?? '').endsWith('Unavailable'))) primaryError = error;
             }
         }
-        if (!chosen) throw lastError;
+        if (!chosen) throw primaryError;
         retire();
         backend = chosen.backend;
         effect = chosen.effect; slab = chosen.slab;
