@@ -879,16 +879,16 @@
   },
   "electron/main.cjs": {
     "@stylistic/indent": {
-      "count": 4449
+      "count": 3548
     },
     "dedicatus/restricted-apis": {
       "count": 4
     },
     "no-extra-boolean-cast": {
-      "count": 2
+      "count": 1
     },
     "no-unused-vars": {
-      "count": 38
+      "count": 7
     },
     "preserve-caught-error": {
       "count": 2
