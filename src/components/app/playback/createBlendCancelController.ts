@@ -1,6 +1,3 @@
-// src/components/app/playback/createBlendCancelController.ts
-// 抽离自 App.tsx 的 automix 取消/seek/暂停/歌词跳转控制面：切到一个稳定的工厂 + 每次渲染刷新
-// 最新依赖快照，返回的四个回调身份不变（原 seekMainAudio 用 useCallback 保持稳定，其余经 ref 读实时值）。
 import { PlayerState, type LyricData, type PlaybackContext, type SongResult } from '../../../types';
 import type { PlaybackNavigationOptions } from '../../../types/appPlayback';
 import { currentTime } from '../../../stores/motionSignals';
@@ -10,6 +7,8 @@ import { seekHifiRoute } from '../../hifi/hifiRouteTransport';
 import { readLiveLyricTime } from '../backgroundThrottling/backgroundLyricHoldStore';
 import { seekExternalSongIfNotLoaded } from './start/externalSongStart';
 import type { TransitionDisplay } from '../../../stores/usePlaybackStore';
+// src/components/app/playback/createBlendCancelController.ts
+// automix 取消/seek/暂停/歌词跳转控制面：只建一次的工厂 + setDeps 每次渲染刷新最新依赖快照，返回的回调身份始终不变（都经闭包读那份快照）。
 
 type PlaySong = (
     song: SongResult,
@@ -203,7 +202,7 @@ export const createBlendCancelController = (initial: BlendCancelControllerDeps):
 
     /**
      * 主进度 seek，也是各条路由最后的落点。各路由拿到的始终是调用方给的原始 time（负值、非有限值都
-     * 原样），与抽离前一致；诊断上报要的清洗在 onSeek 的实现方（useFoliaCoreRuntime.recordSeek）里做。
+     * 原样）；诊断上报要的清洗在 onSeek 的实现方（useFoliaCoreRuntime.recordSeek）里做。
      */
     const seekMainAudio = (time: number): void => {
         const fromSec = currentTime.get();
@@ -221,7 +220,7 @@ export const createBlendCancelController = (initial: BlendCancelControllerDeps):
         }
         // The song on screen belongs to a provider's own player, but nothing is loaded there yet
         // (a session restore): a seek starts it at that position, as it resumes a deck on the web route.
-        // 这里拿的是最新一次渲染的 playSong（抽离前由 latestPlaySongRef 每次渲染刷新）。
+        // 这里拿的是最新一次渲染的 playSong（宿主每次渲染经 setDeps 刷新依赖快照）。
         if (seekExternalSongIfNotLoaded(time, current.playSong)) {
             report();
             return;

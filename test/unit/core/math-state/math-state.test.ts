@@ -358,6 +358,34 @@ describe('6. PR3-R2 硬化：fail-closed / 序列围栏 / 无超调 / 圆权重�
         expect(engine.state[STATE_LAYOUT.CTRL_X + 4]).toBe(60);
     });
 
+    it('目标超出 Float32 范围（1e40）同样拒收：先前的合法目标保留，step 之后整块零 NaN/Inf', () => {
+        // 1e40 在 double 里有限、Math.fround 之后是 Infinity：放进 Float32Array 会静默溢出，再被弹簧一路传染。
+        const engine = createMathStateEngine({ targets: [1, 1, 1e40, 1, 60], initialX: [1, 1e40, 0.5, 0.5, 60] });
+        engine.setTargets([2, 1, 0.25, 0.75, 120]);
+        engine.setTarget(0, 1e40);
+        engine.setTarget(1, -1e40);
+        engine.setTargets([1e40, 1e40, 0.5, 0.25, 1e40]);
+        // 配置里的 1e40 回退默认值；之后写进的 1e40 一个都没落盘。
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET]).toBe(2);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 1]).toBe(1);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 2]).toBe(0.5);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 3]).toBe(0.25);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 4]).toBe(120);
+        expect(engine.state[STATE_LAYOUT.CTRL_X + 1]).toBe(1);
+        expect(engine.state[STATE_LAYOUT.CTRL_X + 2]).toBe(0.5);
+
+        const obs = STATE_MEANS.subarray(0, OBS_DIM);
+        for (let i = 0; i < 20; i += 1) {
+            assertFinite(engine.step(obs, 1000 + i * 64));
+        }
+        // 合法目标照常生效，控制量向它收敛。
+        engine.setTarget(0, 0.5);
+        for (let i = 20; i < 60; i += 1) {
+            assertFinite(engine.step(obs, 1000 + i * 64));
+        }
+        expect(engine.state[STATE_LAYOUT.CTRL_X]).toBeCloseTo(0.5, 2);
+    });
+
     it('乱序 resetTrackContext 拒收与时钟单调不倒流', () => {
         const engine = createMathStateEngine();
         const obs = STATE_MEANS.subarray(0, OBS_DIM);

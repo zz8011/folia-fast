@@ -64,6 +64,8 @@ export interface ControlSnapshot {
 export interface FoliaCoreRuntime {
     pushAudioFrame(pcm: Float32Array, sampleRate: number, nowMs: number): void;
     recordUserEvent(event: UserEventSignal, nowMs: number): void;
+    /** 曲首调用：清掉上一首歌的一次性交互电平（skip / earlyExit / seek），后验向均匀回退一半；持续电平保留。 */
+    resetTrackContext(nowMs: number): void;
     setControlTarget(channel: number, value: number): void;
     setControlTargets(targets: ArrayLike<number>): void;
     clearControlTargetOverride(): void;
@@ -75,6 +77,9 @@ export interface FoliaCoreRuntime {
 const fail = (field: string, message: string, received: unknown): never => {
     throw new FoliaContractError({ code: 'INVALID_ARGUMENT', field, message, received });
 };
+
+/** Float32 能装下的有限值：1e40 这类数在 double 里有限，写进 Float32Array 却静默溢出成 Infinity。 */
+const isFloat32Finite = (value: number): boolean => Number.isFinite(value) && Number.isFinite(Math.fround(value));
 
 /** 6 维交互微信号 → 观测向量的固定通道映射（观测维 6..11）。 */
 const EVENT_CHANNELS: Readonly<Record<keyof UserEventSignal, number>> = {
@@ -112,8 +117,8 @@ const validateStateTargets = (raw: ArrayLike<ArrayLike<number>>): number[][] => 
         }
         const copy: number[] = [];
         for (let c = 0; c < CONTROL_NAMES.length; c += 1) {
-            if (!Number.isFinite(row[c])) {
-                fail(`stateTargets[${s}][${c}]`, 'stateTargets values must be finite', row[c]);
+            if (!isFloat32Finite(row[c])) {
+                fail(`stateTargets[${s}][${c}]`, 'stateTargets values must be finite values a Float32 can hold', row[c]);
             }
             copy.push(row[c]);
         }
@@ -284,13 +289,37 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         }
     };
 
+    const resetTrackContext = (nowMs: number): void => {
+        guard();
+        if (!Number.isFinite(nowMs)) {
+            fail('nowMs', 'nowMs must be a finite timestamp', nowMs);
+        }
+        // skip / earlyExit / seek 是落在某一首歌上的一次性动作，曲首归零，否则下一整首都被上一首的动作拉着走；
+        // volumeSlope / lyricFocus / idle 是持续电平，说的是此刻的音量、页面和播放态，换歌不变，照原值留着。
+        // 观测向量由本运行时持有、每次 step 整份交给观测引擎，所以归零要落在这一份上。
+        obs[EVENT_CHANNELS.skip] = 0;
+        obs[EVENT_CHANNELS.earlyExit] = 0;
+        obs[EVENT_CHANNELS.seek] = 0;
+        observer.resetTrackContext(observer.lastSeq, nowMs);
+        applyPosteriorTargets();
+        try {
+            recorder?.record({
+                module: 'runtime',
+                event: 'track_reset',
+                state_after: { dominantState: observer.dominantState },
+            });
+        } catch (cause) {
+            recordError(cause);
+        }
+    };
+
     const setControlTarget = (channel: number, value: number): void => {
         guard();
         if (!Number.isInteger(channel) || channel < 0 || channel >= CONTROL_NAMES.length) {
             fail('channel', `channel must be an integer in 0..${CONTROL_NAMES.length - 1}`, channel);
         }
-        if (!Number.isFinite(value)) {
-            fail('value', 'value must be a finite control target', value);
+        if (!isFloat32Finite(value)) {
+            fail('value', 'value must be a finite control target a Float32 can hold', value);
         }
         manualTargetOverride = true;
         observer.setTarget(channel, value);
@@ -302,8 +331,8 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             fail('targets', `targets must have ${CONTROL_NAMES.length} finite values`, targets.length);
         }
         for (let c = 0; c < CONTROL_NAMES.length; c += 1) {
-            if (!Number.isFinite(targets[c])) {
-                fail(`targets[${c}]`, 'targets values must be finite', targets[c]);
+            if (!isFloat32Finite(targets[c])) {
+                fail(`targets[${c}]`, 'targets values must be finite values a Float32 can hold', targets[c]);
             }
         }
         manualTargetOverride = true;
@@ -392,6 +421,7 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
     return {
         pushAudioFrame,
         recordUserEvent,
+        resetTrackContext,
         setControlTarget,
         setControlTargets,
         clearControlTargetOverride,

@@ -48,6 +48,9 @@ export interface MathStateEngine {
 
 const DEFAULT_TARGETS: readonly number[] = [1, 1, 0.5, 0.5, 60];
 
+/** Float32 能装下的有限值：1e40 这类数在 double 里有限，写进 Float32Array 却静默溢出成 Infinity。 */
+const isFloat32Finite = (value: number): boolean => Number.isFinite(value) && Number.isFinite(Math.fround(value));
+
 export function createMathStateEngine(config: MathStateConfig = {}): MathStateEngine {
     // fail-closed：非有限或非正的配置项回退默认值，杜绝 NaN/Inf 渗入热路径
     const tau = config.tau !== undefined && Number.isFinite(config.tau) && config.tau > 0
@@ -87,12 +90,12 @@ export function createMathStateEngine(config: MathStateConfig = {}): MathStateEn
         const rawTarget = config.targets !== undefined && c < config.targets.length
             ? config.targets[c]
             : DEFAULT_TARGETS[c];
-        const t = Number.isFinite(rawTarget) ? rawTarget : DEFAULT_TARGETS[c];
+        const t = isFloat32Finite(rawTarget) ? rawTarget : DEFAULT_TARGETS[c];
         target[c] = t;
         const rawInit = config.initialX !== undefined && c < config.initialX.length
             ? config.initialX[c]
             : t;
-        x[c] = Number.isFinite(rawInit) ? rawInit : t;
+        x[c] = isFloat32Finite(rawInit) ? rawInit : t;
         v[c] = 0;
     }
 
@@ -182,14 +185,15 @@ export function createMathStateEngine(config: MathStateConfig = {}): MathStateEn
         }
     };
 
+    // 非法值一律拒收、保留先前的合法态（与配置项同一条 fail-closed 规矩）：范围含超出 Float32 的有限数。
     const setTarget = (channel: number, value: number): void => {
-        if (!Number.isInteger(channel) || channel < 0 || channel >= CONTROL_CHANNELS || !Number.isFinite(value)) return;
+        if (!Number.isInteger(channel) || channel < 0 || channel >= CONTROL_CHANNELS || !isFloat32Finite(value)) return;
         target[channel] = value;
     };
 
     const setTargets = (targets: ArrayLike<number>): void => {
         for (let c = 0; c < CONTROL_CHANNELS; c += 1) {
-            if (c < targets.length && Number.isFinite(targets[c])) target[c] = targets[c];
+            if (c < targets.length && isFloat32Finite(targets[c])) target[c] = targets[c];
         }
     };
 

@@ -346,6 +346,78 @@ describe('foliaCoreRuntime Wave 3C 运行核闭环加固', () => {
         runtime.dispose();
     });
 
+    it('控制目标超出 Float32 范围（1e40）一律 Fail-Fast：被拒的那次零写入，之后的合法值照常生效，全程零 NaN', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        const listen = (fromMs: number, frames: number): void => {
+            for (let i = 0; i < frames; i += 1) runtime.pushAudioFrame(sinePcm(64), 48_000, fromMs + i * 1000);
+        };
+        runtime.setControlTargets([0.2, 0.3, 0.4, 0.5, 30]);
+        listen(1000, 32);
+        const settled = Array.from(runtime.getControlSnapshot().controls);
+
+        // 1e40 在 double 里有限、Math.fround 之后是 Infinity：放行就会写进 Float32Array，再被弹簧一路传染成 NaN。
+        const rejected = [
+            () => runtime.setControlTarget(0, 1e40),
+            () => runtime.setControlTarget(0, -1e40),
+            () => runtime.setControlTargets([1e40, 0.3, 0.4, 0.5, 30]),
+            () => runtime.setControlTargets([0.2, 0.3, 0.4, 0.5, 1e40]),
+        ];
+        for (const attempt of rejected) {
+            expect(attempt).toThrow(FoliaContractError);
+            expect(attempt).toThrow(/Float32/);
+        }
+        // 整组校验先于写入：夹在 1e40 前面的合法通道也没被碰，继续听下去没有 NaN。
+        listen(40_000, 8);
+        const after = runtime.getControlSnapshot();
+        after.controls.forEach((control, channel) => expect(control).toBeCloseTo(settled[channel], 6));
+        expect(after.lastError).toBeNull();
+
+        // 被拒之后合法值照常生效。
+        runtime.setControlTarget(0, 0.9);
+        runtime.setControlTargets([0.9, 0.1, 0.1, 0.1, 24]);
+        listen(60_000, 32);
+        const recovered = runtime.getControlSnapshot();
+        recovered.controls.forEach((control, channel) => expect(control).toBeCloseTo([0.9, 0.1, 0.1, 0.1, 24][channel], 6));
+        runtime.dispose();
+    });
+
+    it('resetTrackContext 清掉 skip / earlyExit / seek，保留 volumeSlope / lyricFocus / idle，并落一条 track_reset', () => {
+        type Runtime = ReturnType<typeof createFoliaCoreRuntime>;
+        /** 同一首歌的前史：六个交互全给满；`atSongStart` 决定曲首的观测里还剩什么。 */
+        const listenInto = (atSongStart: (runtime: Runtime) => void, reset = true): Runtime => {
+            const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+            runtime.recordUserEvent({ skip: 1, earlyExit: 1, seek: 1, volumeSlope: 0.5, lyricFocus: 1, idle: 0 }, 1000);
+            if (reset) runtime.resetTrackContext(2000);
+            atSongStart(runtime);
+            for (let i = 0; i < 6; i += 1) runtime.pushAudioFrame(sinePcm(64), 48_000, 3000 + i * 64);
+            return runtime;
+        };
+        // 空事件只步进、不改观测：resetOnly 之后看到的就是重置留下的观测本身。
+        const resetOnly = listenInto(runtime => runtime.recordUserEvent({}, 2500));
+        const levelsKept = listenInto(runtime => runtime.recordUserEvent({ volumeSlope: 0.5, lyricFocus: 1, idle: 0 }, 2500));
+        const edgesCleared = listenInto(runtime => runtime.recordUserEvent({ skip: 0, earlyExit: 0, seek: 0 }, 2500));
+        const sameAs = (first: ReturnType<Runtime['getControlSnapshot']>, second: ReturnType<Runtime['getControlSnapshot']>): void => {
+            expect(first.dominantState).toBe(second.dominantState);
+            expect(first.controls).toEqual(second.controls);
+            expect(first.confidenceEntropy).toBe(second.confidenceEntropy);
+        };
+        sameAs(resetOnly.getControlSnapshot(), levelsKept.getControlSnapshot());
+        sameAs(resetOnly.getControlSnapshot(), edgesCleared.getControlSnapshot());
+
+        // 对照：不重置的话，上一首的 skip / earlyExit / seek 还压在观测里，同一批音频帧听出另一个状态。
+        const neverReset = listenInto(runtime => runtime.recordUserEvent({}, 2500), false);
+        expect(neverReset.getControlSnapshot().dominantState).not.toBe(resetOnly.getControlSnapshot().dominantState);
+        for (const runtime of [resetOnly, levelsKept, edgesCleared, neverReset]) runtime.dispose();
+
+        const recorder = createFlightRecorder();
+        const recorded = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, recorder });
+        recorded.resetTrackContext(1000);
+        expect(recorder.dumpRecent().filter(record => record.module === 'runtime' && record.event === 'track_reset')).toHaveLength(1);
+        expect(() => recorded.resetTrackContext(Number.NaN)).toThrow(FoliaContractError);
+        recorded.dispose();
+        expect(() => recorded.resetTrackContext(1000)).toThrow(FoliaContractError);
+    });
+
     it('clearControlTargetOverride 解除手动覆写并恢复后验自动驱动', () => {
         const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
         runtime.setControlTargets([0.1, 0.1, 0.1, 0.1, 20]);
