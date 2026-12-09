@@ -6,14 +6,7 @@ import net from 'node:net';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
 
-// test/unit/electron/obsBrowserSource.test.ts
-//
-// The OBS browser source is a 127.0.0.1 HTTP server main.cjs used to host inline: an SSE event
-// stream, the overlay page and its static assets, gated by a per-install token. main.cjs cannot be
-// imported without booting the whole app, so the server moved to electron/obsBrowserSource.cjs and
-// these tests drive that production code over a real loopback socket: disabled answers 503, a wrong
-// token answers 401, a path that resolves outside the dist root answers 403, connected clients get
-// the bootstrap events and every later publication, and stop closes the clients.
+// test/unit/electron/obsBrowserSource.test.ts：在真实回环 socket 上驱动 electron/obsBrowserSource.cjs——开关、口令、distRoot 边界、事件流与停止。
 
 const rootDir = path.resolve(__dirname, '../../../');
 const require = createRequire(import.meta.url);

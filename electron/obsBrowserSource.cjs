@@ -27,14 +27,20 @@ function getStaticContentType(filePath) {
 }
 
 /**
- * OBS 浏览器源。只监听 127.0.0.1；事件流和页面要带对口令，健康检查不用。
+ * OBS 浏览器源：只监听 127.0.0.1 的本地 HTTP 服务。门禁按路径分开：
+ * - `GET /obs/health` 是本机探针：不看开关、不校验口令，回 200 和当前状态。
+ * - 开关关着时，健康检查以外一律 503。
+ * - `GET /obs`（页面）和 `GET /obs/events`（事件流）要带对口令，否则 401。
+ * - 其余请求（含 `GET /` 和静态资源）不校验口令，只限定在 distRoot 之内：先按词法边界挡穿越
+ *   （path.resolve 之后必须带 distRoot 的路径分隔符前缀），再对 distRoot 和目标各取一次 realpath，
+ *   解完符号链接还必须在界内。
  * @param {object} dependencies
  * @param {object} dependencies.store 主进程的设置存储：开关、口令、端口都在里面。
  * @param {() => (object | null)} dependencies.getMainWindow 每次调用时才取主窗口：它可能还没建好，也可能已被销毁。
  * @param {() => void} dependencies.refreshBackgroundThrottling 浏览器源连上或断开后，让后台节流重新判断要不要让路。
  * @param {() => boolean} dependencies.isDevRuntime 开发运行时：页面由 Vite 提供，请求转过去。
  * @param {() => string} dependencies.getDevServerOrigin 开发时 Vite 的地址。
- * @param {string} dependencies.distRoot 打包后页面和静态文件的根目录；根目录之外的一律不读。
+ * @param {string} dependencies.distRoot 页面和静态文件的根目录；根目录之外的一律不读（符号链接指向的也不读）。
  */
 function createObsBrowserSource({
     store,
@@ -350,7 +356,6 @@ function createObsBrowserSource({
         stop: stopObsBrowserSourceServer,
         syncServerState: syncObsBrowserSourceServerState,
 
-        // 设置页的开关：先落盘，再按新值起或停服务，返回最新状态。
         async setEnabled(enabled) {
             store.set(OBS_BROWSER_SOURCE_ENABLED_SETTING_KEY, Boolean(enabled));
             return syncObsBrowserSourceServerState();
@@ -364,7 +369,6 @@ function createObsBrowserSource({
             return buildObsBrowserSourceStatus();
         },
 
-        // 渲染层推来的最新一份，转给连着的浏览器源；空值只记住“现在没有”，不推。
         publishConfig(config) {
             latestConfig = config || null;
             if (latestConfig) {
