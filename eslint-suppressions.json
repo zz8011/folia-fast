@@ -879,7 +879,7 @@
   },
   "electron/main.cjs": {
     "@stylistic/indent": {
-      "count": 3548
+      "count": 3088
     },
     "dedicatus/restricted-apis": {
       "count": 4
