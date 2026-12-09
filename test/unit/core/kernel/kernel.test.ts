@@ -18,6 +18,7 @@ import {
     createFlightRecorder,
     createTraceId,
     isPlainObject,
+    isSensitiveKey,
     isUnsafeKey,
     levenshtein,
     redactSensitiveText,
@@ -229,6 +230,76 @@ describe('3am logging: redaction, monotonic clock and bounded ring buffer', () =
         expect(capture(() => recorder.record({ module: '', event: 'x' })).field).toBe('module');
         expect(createTraceId()).toMatch(/^[0-9a-f]{16}$/);
         expect(createTraceId()).not.toBe(createTraceId());
+    });
+});
+
+describe('credential redaction: zero plaintext leak across log and error paths', () => {
+    it('recognizes sensitive key names without misfiring on business keys', () => {
+        for (const key of ['password', 'passwd', 'pwd', 'token', 'access_token', 'sessionToken', 'cookie', 'api_key', 'x-oss-signature', 'secret', 'authorization', 'signature', 'session', 'credential']) {
+            expect(isSensitiveKey(key)).toBe(true);
+        }
+        for (const key of ['phone', 'module', 'event', 'trace_id', 'fps', 'state_before', 'state_after', 'err_code']) {
+            expect(isSensitiveKey(key)).toBe(false);
+        }
+    });
+
+    it('keeps recorder snapshots and sink free of password/cookie/token plaintext', () => {
+        const sunk: unknown[] = [];
+        const recorder = createFlightRecorder({ capacity: 8, sink: (entry) => sunk.push(entry) });
+        recorder.record({ module: 'auth', event: 'login', state_before: { password: 'hunter2', cookie: 'MUSIC_U=x', token: 't_val' } });
+        const dumped = JSON.stringify(recorder.dumpRecent());
+        const sunkJson = JSON.stringify(sunk);
+        for (const secret of ['hunter2', 'MUSIC_U=x', 't_val']) {
+            expect(dumped).not.toContain(secret);
+            expect(sunkJson).not.toContain(secret);
+        }
+        expect(dumped).toContain('[REDACTED]');
+    });
+
+    it('preserves phone but strips password and cookie across registry invoke_start/invoke_ok', async () => {
+        const recorder = createFlightRecorder({ capacity: 16 });
+        const registry = createContractRegistry();
+        registry.register({
+            name: 'auth.login',
+            safety: ['readOnly'],
+            validate: (input) => input,
+            handler: async () => ({ ok: true, cookie: 'MUSIC_U=a; __csrf=b' }),
+        });
+        await registry.invoke('auth.login', { phone: '13800000000', password: 'pw_secret' }, { recorder });
+        const text = JSON.stringify(recorder.dumpRecent());
+        expect(text).toContain('13800000000');
+        for (const secret of ['pw_secret', 'MUSIC_U=a', '__csrf=b']) expect(text).not.toContain(secret);
+    });
+
+    it('redacts plaintext in toFoliaError message and received', () => {
+        const json = JSON.stringify(toFoliaError({ headers: { cookie: 'MUSIC_U=x' }, token: 'tok_raw' }).toJSON());
+        expect(json).not.toContain('MUSIC_U=x');
+        expect(json).not.toContain('tok_raw');
+    });
+
+    it('redacts structured received on FoliaContractError.toJSON', () => {
+        const error = new FoliaContractError({ code: 'INVALID_ARGUMENT', received: { password: 'hunter2' } });
+        expect(JSON.stringify(error.toJSON().received)).not.toContain('hunter2');
+    });
+
+    it('redacts every text variant in redactSensitiveText and FoliaContractError.toJSON', () => {
+        const variants: Array<{ text: string; secrets: string[] }> = [
+            { text: '{"token":"tok123"}', secrets: ['tok123'] },
+            { text: '{"password": "pw123"}', secrets: ['pw123'] },
+            { text: 'auth_token=at123', secrets: ['at123'] },
+            { text: 'sessionToken=st123', secrets: ['st123'] },
+            { text: 'access_token=acc123', secrets: ['acc123'] },
+            { text: 'Authorization: Basic dXNlcjpwYXNz', secrets: ['dXNlcjpwYXNz'] },
+            { text: 'Cookie: MUSIC_U=a; __csrf=b', secrets: ['MUSIC_U=a', '__csrf=b'] },
+        ];
+        for (const { text, secrets } of variants) {
+            const redacted = redactSensitiveText(text);
+            const errorJson = JSON.stringify(new FoliaContractError({ message: text }).toJSON());
+            for (const secret of secrets) {
+                expect(redacted).not.toContain(secret);
+                expect(errorJson).not.toContain(secret);
+            }
+        }
     });
 });
 

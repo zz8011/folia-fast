@@ -42,31 +42,76 @@ function truncate(text: string, max: number): string {
     return text.length <= max ? text : `${text.slice(0, max)}…(${text.length} chars)`;
 }
 
-// 错误对象自身的脱敏兜底：结构化日志模块负责常规脱敏，这里只保留最小红线集。
-function redactPreview(text: string): string {
-    return text
-        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-        .replace(/\b(token|cookie|api[_-]?key|password|secret|x-oss-signature)\b(\s*[=:]\s*)(["']?)[^\s"'&,;}]+/gi, '$1$2$3[REDACTED]');
+// 统一凭据脱敏真值：errors.ts 与 log.ts 共用同一套键名识别与文本脱敏，杜绝双份漂移。
+const SENSITIVE_KEY_WORDS = [
+    'token', 'cookie', 'password', 'passwd', 'pwd', 'secret',
+    'authorization', 'signature', 'session', 'credential',
+] as const;
+
+const API_KEY_PATTERN = /api[_-]?key/;
+
+// 不区分大小写识别敏感键名：token/cookie/password 等作为词段或后缀出现即命中，普通业务键不误伤。
+export function isSensitiveKey(key: string): boolean {
+    if (typeof key !== 'string') return false;
+    const lower = key.toLowerCase();
+    if (API_KEY_PATTERN.test(lower)) return true;
+    return SENSITIVE_KEY_WORDS.some((word) => lower.includes(word));
+}
+
+const AUTH_SCHEME_PATTERN = /\b(Authorization\s*:\s*)?(Bearer|Basic)\s+[A-Za-z0-9_.~+\/=\-]+/gi;
+const COOKIE_HEADER_PATTERN = /\b(Set-Cookie|Cookie)\s*:\s*("(?:\\.|[^"\\])*"|[^\r\n]*)/gi;
+const JSON_PAIR_PATTERN = /"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+const KEY_VALUE_PATTERN = /([A-Za-z][A-Za-z0-9_-]*)\s*([=:])(?!\/\/)\s*("[^"]*"|'[^']*'|[^\s,;&}]+)/g;
+
+// 文本脱敏：遮蔽 Bearer/Basic 凭据、Cookie 整段、JSON 引号写法与 key=value 赋值。
+export function redactSensitiveText(text: string): string {
+    if (typeof text !== 'string' || text.length === 0) return '';
+    let output = text;
+    output = output.replace(AUTH_SCHEME_PATTERN, '$1$2 [REDACTED]');
+    output = output.replace(COOKIE_HEADER_PATTERN, '$1: [REDACTED]');
+    output = output.replace(JSON_PAIR_PATTERN, (match, key: string) =>
+        (isSensitiveKey(key) ? `"${key}": "[REDACTED]"` : match));
+    output = output.replace(KEY_VALUE_PATTERN, (match, key: string, separator: string) =>
+        (isSensitiveKey(key) ? `${key}${separator}[REDACTED]` : match));
+    return output;
+}
+
+// 预览值结构脱敏：递归对象/数组（保留防环），敏感键名直接替换，普通字符串跑文本脱敏，最后再兜底一遍。
+function sanitizePreview(value: unknown, seen: WeakSet<object>): unknown {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'string') return redactSensitiveText(value);
+    if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'bigint') return `${value}n`;
+    if (typeof value === 'function') return '[function]';
+    if (typeof value === 'symbol') return '[symbol]';
+    if (typeof value !== 'object') return String(value);
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    try {
+        if (Array.isArray(value)) return value.map((item) => sanitizePreview(item, seen));
+        const plain: Record<string, unknown> = {};
+        for (const key of Object.keys(value)) {
+            plain[key] = isSensitiveKey(key) ? '[REDACTED]' : sanitizePreview((value as Record<string, unknown>)[key], seen);
+        }
+        return plain;
+    } finally {
+        seen.delete(value);
+    }
 }
 
 function previewValue(value: unknown): unknown {
     if (value === undefined || value === null) return null;
-    if (typeof value === 'string') return truncate(redactPreview(value), MAX_PREVIEW);
+    if (typeof value === 'string') return truncate(redactSensitiveText(value), MAX_PREVIEW);
     if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
     if (typeof value === 'boolean') return value;
     if (typeof value === 'bigint') return `${value}n`;
     if (typeof value === 'function') return '[function]';
     if (typeof value === 'symbol') return '[symbol]';
     try {
-        const seen = new WeakSet<object>();
-        const json = JSON.stringify(value, (_key, candidate: unknown) => {
-            if (typeof candidate === 'object' && candidate !== null) {
-                if (seen.has(candidate)) return '[Circular]';
-                seen.add(candidate);
-            }
-            return candidate;
-        });
-        return truncate(redactPreview(json ?? '[unserializable]'), MAX_PREVIEW);
+        const sanitized = sanitizePreview(value, new WeakSet<object>());
+        const json = JSON.stringify(sanitized) ?? '[unserializable]';
+        return truncate(redactSensitiveText(json), MAX_PREVIEW);
     } catch {
         return '[unserializable]';
     }
@@ -116,16 +161,16 @@ export class FoliaContractError extends Error {
             httpStatus: this.httpStatus,
             exitCode: this.exitCode,
             legacyCode: this.legacyCode,
-            message: truncate(redactPreview(this.message), MAX_MESSAGE),
+            message: truncate(redactSensitiveText(this.message), MAX_MESSAGE),
             field: this.field,
             path: this.path,
             received: previewValue(this.received),
             expected: previewValue(this.expected),
-            fixExample: this.fixExample === null ? null : truncate(redactPreview(this.fixExample), MAX_MESSAGE),
-            hint: this.hint === null ? null : truncate(redactPreview(this.hint), MAX_MESSAGE),
-            recovery: this.recovery === null ? null : truncate(redactPreview(this.recovery), MAX_MESSAGE),
+            fixExample: this.fixExample === null ? null : truncate(redactSensitiveText(this.fixExample), MAX_MESSAGE),
+            hint: this.hint === null ? null : truncate(redactSensitiveText(this.hint), MAX_MESSAGE),
+            recovery: this.recovery === null ? null : truncate(redactSensitiveText(this.recovery), MAX_MESSAGE),
             cause: cause instanceof Error
-                ? { name: cause.name, message: truncate(redactPreview(cause.message), MAX_MESSAGE) }
+                ? { name: cause.name, message: truncate(redactSensitiveText(cause.message), MAX_MESSAGE) }
                 : previewValue(cause),
         };
     }
@@ -183,11 +228,11 @@ export function toFoliaError(error: unknown, fallback: FoliaErrorFallback = {}):
             expected: 'a FoliaContractError',
             hint: fallback.hint ?? 'A non-contract error escaped an internal boundary.',
             recovery: fallback.recovery ?? 'Inspect the cause stack and convert this call site to throw FoliaContractError.',
-            message: truncate(redactPreview(error.message || error.name), MAX_MESSAGE),
+            message: truncate(redactSensitiveText(error.message || error.name), MAX_MESSAGE),
             cause: error,
         });
     }
-    const rendered = typeof error === 'string' ? `Non-Error thrown: ${truncate(redactPreview(error), MAX_PREVIEW)}` : `Non-Error thrown: ${String(previewValue(error))}`;
+    const rendered = typeof error === 'string' ? `Non-Error thrown: ${truncate(redactSensitiveText(error), MAX_PREVIEW)}` : `Non-Error thrown: ${String(previewValue(error))}`;
     return new FoliaContractError({
         code,
         field: fallback.field,

@@ -1,5 +1,5 @@
 // 结构化日志内核：固定十字段信封、脱敏、单调时钟与定长飞行记录器。
-import { FoliaContractError } from './errors.ts';
+import { FoliaContractError, isSensitiveKey, redactSensitiveText } from './errors.ts';
 
 export interface LogRecord {
     ts_mono_ms: number;
@@ -30,22 +30,6 @@ const MAX_TEXT = 2000;
 
 function truncateText(text: string): string {
     return text.length <= MAX_TEXT ? text : `${text.slice(0, MAX_TEXT)}…(${text.length} chars)`;
-}
-
-const REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
-    [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]'],
-    [
-        /\b(token|cookie|api[_-]?key|access_token|refresh_token|password|secret|x-oss-signature)\b(\s*[=:]\s*)(["']?)[^\s"'&,;}]+/gi,
-        '$1$2$3[REDACTED]',
-    ],
-];
-
-// 凭据脱敏：日志与错误序列化的共同红线，任何明文 token / cookie / 签名都不得落盘。
-export function redactSensitiveText(text: string): string {
-    if (typeof text !== 'string' || text.length === 0) return '';
-    let output = text;
-    for (const [pattern, replacement] of REDACTIONS) output = output.replace(pattern, replacement);
-    return output;
 }
 
 function safeText(value: string): string {
@@ -88,7 +72,7 @@ function snapshotValue(value: unknown, depth = 0, seen: WeakSet<object> = new We
         for (const key of Object.keys(object)) {
             if (count >= MAX_SNAPSHOT_ITEMS) break;
             count += 1;
-            plain[key] = snapshotValue((object as Record<string, unknown>)[key], depth + 1, seen);
+            plain[key] = isSensitiveKey(key) ? '[REDACTED]' : snapshotValue((object as Record<string, unknown>)[key], depth + 1, seen);
         }
         return plain;
     } finally {
