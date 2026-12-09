@@ -92,6 +92,13 @@ const BREAK_SEC = 0.12;
 /** Past this the readings are not describing a steady playback and nothing should be built on them. */
 const MAX_TRUSTED_ERROR_SEC = 0.05;
 
+/**
+ * Fixed ring capacity: more than the 1.5s window at a 60Hz reading rate, so in practice the window
+ * is evicted by time and the ring never wraps past its own oldest sample.
+ */
+const RING_CAPACITY = 256;
+const RING_MASK = RING_CAPACITY - 1;
+
 export interface DeckClock {
     /** One reading. Driven by the same timer that feeds the level analyser. */
     sample: (media: number, context: number) => void;
@@ -106,11 +113,58 @@ export interface DeckClock {
 }
 
 export const createDeckClock = (): DeckClock => {
-    let samples: ClockSample[] = [];
+    // Two preallocated ring buffers, one slot per reading; `sample` never allocates, unlike the old
+    // `{ media, context }` object per reading plus the O(n) Array.shift() eviction.
+    const mediaBuf = new Float64Array(RING_CAPACITY);
+    const contextBuf = new Float64Array(RING_CAPACITY);
+    let head = 0;
+    let size = 0;
+    let lastContext = NaN;
     let cached: ClockFit | null = null;
 
-    const refit = () => {
-        cached = fitClock(samples);
+    const reset = () => {
+        head = 0;
+        size = 0;
+        lastContext = NaN;
+        cached = null;
+    };
+
+    // Least squares over the current ring window, in time order, without building an array.
+    const refit = (): ClockFit | null => {
+        const count = size;
+        if (count < 4) {
+            cached = null;
+            return null;
+        }
+        let meanX = 0;
+        let meanY = 0;
+        for (let i = 0; i < count; i += 1) {
+            const idx = (head - count + i) & RING_MASK;
+            meanX += contextBuf[idx];
+            meanY += mediaBuf[idx];
+        }
+        meanX /= count;
+        meanY /= count;
+        let top = 0;
+        let bottom = 0;
+        for (let i = 0; i < count; i += 1) {
+            const idx = (head - count + i) & RING_MASK;
+            const dx = contextBuf[idx] - meanX;
+            top += dx * (mediaBuf[idx] - meanY);
+            bottom += dx * dx;
+        }
+        if (!(bottom > 0)) {
+            cached = null;
+            return null;
+        }
+        const rate = top / bottom;
+        const offset = meanY - rate * meanX;
+        let squared = 0;
+        for (let i = 0; i < count; i += 1) {
+            const idx = (head - count + i) & RING_MASK;
+            squared += (mediaBuf[idx] - (offset + rate * contextBuf[idx])) ** 2;
+        }
+        cached = { offset, rate, error: Math.sqrt(squared / count), samples: count };
         return cached;
     };
 
@@ -122,20 +176,34 @@ export const createDeckClock = (): DeckClock => {
     return {
         sample: (media, context) => {
             if (!Number.isFinite(media) || !Number.isFinite(context)) return;
-            const fit = cached;
-            if (fit && Math.abs(media - (fit.offset + fit.rate * context)) > BREAK_SEC) {
-                samples = [];
-                cached = null;
+            // A negative media position is a different timeline, never a point on the fitted line.
+            if (media < 0) {
+                reset();
+                return;
             }
-            samples.push({ media, context });
-            while (samples.length && context - samples[0].context > WINDOW_SEC) samples.shift();
+            // The audio clock stepped backwards: whatever it was measuring ended, so a fit spanning
+            // the discontinuity would describe neither timeline. Start the new one clean.
+            if (size > 0 && context < lastContext) reset();
+            const fit = cached;
+            if (fit && Math.abs(media - (fit.offset + fit.rate * context)) > BREAK_SEC) reset();
+
+            mediaBuf[head] = media;
+            contextBuf[head] = context;
+            head = (head + 1) & RING_MASK;
+            if (size < RING_CAPACITY) size += 1;
+            lastContext = context;
+
+            // O(1) eviction from the head; the write above already evicted the oldest on overflow.
+            while (size > 0 && context - contextBuf[(head - size) & RING_MASK] > WINDOW_SEC) size -= 1;
             refit();
         },
         positionAt: contextTime => {
+            if (!Number.isFinite(contextTime)) return null;
             const fit = trusted();
             return fit ? fit.offset + fit.rate * contextTime : null;
         },
         reaches: (mediaPosition, notBefore) => {
+            if (!Number.isFinite(mediaPosition) || !Number.isFinite(notBefore)) return null;
             const fit = trusted();
             if (!fit) return null;
             const when = (mediaPosition - fit.offset) / fit.rate;
@@ -143,9 +211,6 @@ export const createDeckClock = (): DeckClock => {
         },
         rate: () => trusted()?.rate ?? null,
         fit: () => cached,
-        reset: () => {
-            samples = [];
-            cached = null;
-        },
+        reset,
     };
 };

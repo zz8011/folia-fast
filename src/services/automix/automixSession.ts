@@ -193,6 +193,8 @@ export const createAutomixSession = (ports: AutomixSessionPorts) => {
     let releaseTimer: ReturnType<typeof setTimeout> | null = null;
     let holdingAutoplay = false;
     let appliedTrimDb = 0;
+    /** Unfired `loadedmetadata` seek listeners, keyed by element, so a newer seek or teardown can revoke them. */
+    const pendingSeekCleanups = new Map<HTMLAudioElement, () => void>();
 
     const clearTimers = () => {
         if (cleanupTimer !== null) {
@@ -207,6 +209,8 @@ export const createAutomixSession = (ports: AutomixSessionPorts) => {
             clearTimeout(releaseTimer);
             releaseTimer = null;
         }
+        for (const cleanup of pendingSeekCleanups.values()) cleanup();
+        pendingSeekCleanups.clear();
     };
 
     /** The only writer of the hold, so "held" and "the app is not playing" cannot come apart. */
@@ -226,6 +230,7 @@ export const createAutomixSession = (ports: AutomixSessionPorts) => {
      * through a stopped clock is a rate of zero and would be believed.
      */
     const sampleDecks = (contextTime: number) => {
+        if (!Number.isFinite(contextTime)) return;
         (['A', 'B'] as const).forEach(deck => {
             const element = ports.getElement(deck);
             if (!element || element.paused || !Number.isFinite(element.currentTime)) return;
@@ -255,7 +260,14 @@ export const createAutomixSession = (ports: AutomixSessionPorts) => {
      * currentTime, and the last write before play() is the one that counts.
      */
     const seekTo = (element: HTMLAudioElement, position: number) => {
-        if (!(position > 0.05)) return;
+        // A newer seek, a song change or a teardown must be able to revoke any pending listener:
+        // a stale `loadedmetadata` from a previous track otherwise jumps the new track's currentTime.
+        const stale = pendingSeekCleanups.get(element);
+        if (stale !== undefined) {
+            stale();
+            pendingSeekCleanups.delete(element);
+        }
+        if (!Number.isFinite(position) || !(position > 0.05)) return;
         const apply = () => {
             if (Math.abs(element.currentTime - position) < 0.02) return;
             try {
@@ -264,8 +276,20 @@ export const createAutomixSession = (ports: AutomixSessionPorts) => {
                 // Not seekable yet. The second attempt before release usually is.
             }
         };
-        if (element.readyState >= 1) apply();
-        else element.addEventListener('loadedmetadata', apply, { once: true });
+        if (element.readyState >= 1) {
+            apply();
+            return;
+        }
+        const handler = () => {
+            pendingSeekCleanups.delete(element);
+            apply();
+        };
+        const cleanup = () => {
+            element.removeEventListener('loadedmetadata', handler);
+            pendingSeekCleanups.delete(element);
+        };
+        element.addEventListener('loadedmetadata', handler, { once: true });
+        pendingSeekCleanups.set(element, cleanup);
     };
 
     /**
