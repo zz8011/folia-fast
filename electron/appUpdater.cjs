@@ -610,13 +610,15 @@ function createAppUpdater({
         }
     }
 
-    // 安装的前提：更新器在、这个运行时能自动更新、更新已经下载完。
     function isReadyToInstall() {
         return Boolean(ensureAutoUpdater()) && isAutoUpdaterSupported() && updateState.status === 'downloaded';
     }
 
-    // 调用前先问过 isReadyToInstall()：这里只让更新器装上并重启。
+    // 自己再核一遍前提，不靠调用方先问：没到“已下载完”就拒绝，不把安装交给更新器。
     function quitAndInstall() {
+        if (!isReadyToInstall()) {
+            return false;
+        }
         const updater = ensureAutoUpdater();
         if (!updater) {
             return false;
