@@ -10,6 +10,7 @@ import {
     type DirectorySearchableItem,
 } from '../../../../src/library/core/directory/directorySearch.ts';
 import { createFlightRecorder, FoliaContractError } from '../../../../src/core/kernel/index.ts';
+import { CONTROL_NAMES } from '../../../../src/core/math-state/index.ts';
 import { createLyricsFlat } from '../../../../src/core/data/index.ts';
 import {
     createEffectRegistry,
@@ -158,14 +159,14 @@ describe('directorySearch 10k 索引等价与快于全表扫描', () => {
         // 先证明该查询下索引与扫描等价。
         expect(index.search(query)).toEqual(items.filter(item => matchesDirectorySearch(item, query)));
 
-        // 决定性指标：索引只读候选条目的字段，扫描读遍所有条目。
+        // 决定性指标：索引查询只走预存文本，不读任何条目字段；扫描读遍所有条目。
         counter.reads = 0;
         index.search(query);
         const indexedReads = counter.reads;
         counter.reads = 0;
         items.filter(item => matchesDirectorySearch(item, query));
         const scannedReads = counter.reads;
-        expect(indexedReads).toBeGreaterThan(0);
+        expect(indexedReads).toBe(0);
         expect(indexedReads).toBeLessThan(scannedReads);
 
         // 墙钟：热身一次后，索引查询严格快于全表扫描。
@@ -297,5 +298,153 @@ describe('foliaCoreRuntime 四核闭环与失败即停', () => {
         const runtime = createFoliaCoreRuntime({ fftSize: 32, sampleRate: 48_000 });
         expect(() => runtime.pushAudioFrame(new Float32Array(0), 48_000, 0)).toThrow(FoliaContractError);
         runtime.dispose();
+    });
+});
+
+describe('foliaCoreRuntime Wave 3C 运行核闭环加固', () => {
+    const sinePcm = (size: number): Float32Array => {
+        const pcm = new Float32Array(size);
+        for (let i = 0; i < size; i += 1) pcm[i] = Math.sin((i * 2 * Math.PI * 440) / 48_000);
+        return pcm;
+    };
+    const visualGainChannel = CONTROL_NAMES.indexOf('visualGain');
+    const lyricBreathChannel = CONTROL_NAMES.indexOf('lyricBreath');
+
+    it('高能音频与探索事件后控制目标随后验真实演化，不再停在构造初值', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        const initial = runtime.getControlSnapshot();
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 2000);
+        const afterAudio = runtime.getControlSnapshot();
+        expect(afterAudio.controls[visualGainChannel]).not.toBe(initial.controls[visualGainChannel]);
+        expect(afterAudio.controls[lyricBreathChannel]).not.toBe(initial.controls[lyricBreathChannel]);
+
+        runtime.recordUserEvent({ skip: 1, earlyExit: 1, seek: 1, volumeSlope: 1, lyricFocus: 0, idle: 0 }, 3000);
+        const afterExplore = runtime.getControlSnapshot();
+        expect(afterExplore.controls[visualGainChannel]).not.toBe(initial.controls[visualGainChannel]);
+        expect(afterExplore.controls[lyricBreathChannel]).not.toBe(initial.controls[lyricBreathChannel]);
+        for (const control of afterExplore.controls) expect(Number.isFinite(control)).toBe(true);
+        runtime.dispose();
+    });
+
+    it('setControlTarget / setControlTargets 驱动控制量收敛，非法输入一律 Fail-Fast', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        const initial = runtime.getControlSnapshot();
+        expect(() => runtime.setControlTargets([0.2, 0.2, 0.2, 0.2, 30])).not.toThrow();
+        for (let i = 0; i < 8; i += 1) runtime.pushAudioFrame(sinePcm(64), 48_000, (i + 1) * 1000);
+        const snapshot = runtime.getControlSnapshot();
+        expect(snapshot.controls[visualGainChannel]).toBeLessThan(initial.controls[visualGainChannel]);
+        expect(snapshot.controls[visualGainChannel]).toBeLessThan(0.5);
+        expect(snapshot.controls[4]).toBeLessThan(initial.controls[4]);
+
+        expect(() => runtime.setControlTargets([1, 2, 3])).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTargets([1, 2, 3, 4, Number.NaN])).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTarget(-1, 0.5)).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTarget(CONTROL_NAMES.length, 0.5)).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTarget(0.5, 0.5)).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTarget(0, Number.POSITIVE_INFINITY)).toThrow(FoliaContractError);
+        runtime.dispose();
+    });
+
+    it('clearControlTargetOverride 解除手动覆写并恢复后验自动驱动', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        runtime.setControlTargets([0.1, 0.1, 0.1, 0.1, 20]);
+        runtime.clearControlTargetOverride();
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);
+        const snapshot = runtime.getControlSnapshot();
+        expect(snapshot.controls[visualGainChannel]).not.toBe(0.1);
+        expect(Number.isFinite(snapshot.controls[visualGainChannel])).toBe(true);
+        runtime.dispose();
+    });
+
+    it('recordUserEvent 两阶段原子校验：NaN 字段零污染持久化观测', () => {
+        const runtimeA = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        const runtimeB = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        expect(() => runtimeA.recordUserEvent(
+            { skip: 1, earlyExit: 1, seek: 1, volumeSlope: 1, lyricFocus: 0, idle: Number.NaN },
+            1000,
+        )).toThrow(FoliaContractError);
+
+        const silence = new Float32Array(64);
+        for (let i = 0; i < 10; i += 1) {
+            runtimeA.pushAudioFrame(silence, 48_000, 2000 + i * 100);
+            runtimeB.pushAudioFrame(silence, 48_000, 2000 + i * 100);
+        }
+        const a = runtimeA.getControlSnapshot();
+        const b = runtimeB.getControlSnapshot();
+        expect(a.dominantState).toBe(b.dominantState);
+        expect(a.controls).toEqual(b.controls);
+        expect(a.confidenceEntropy).toBeCloseTo(b.confidenceEntropy, 6);
+        runtimeA.dispose();
+        runtimeB.dispose();
+    });
+
+    it('歌词播放位置与单调时钟解耦：uptime 60s 不再跳到末行', () => {
+        const lyrics = createLyricsFlat([
+            { startMs: 0, endMs: 1000, text: '第一句' },
+            { startMs: 1000, endMs: 2000, text: '第二句' },
+        ]);
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, lyrics });
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 60_000);
+        expect(runtime.getControlSnapshot().lyricLineIndex).toBe(0);
+        runtime.dispose();
+    });
+
+    it('setPlaybackPosition 支持向后 seek，且绝不干扰 observer 单调时钟围栏', () => {
+        const lyrics = createLyricsFlat([
+            { startMs: 0, endMs: 1000, text: '第一句' },
+            { startMs: 1000, endMs: 2000, text: '第二句' },
+        ]);
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, lyrics });
+        runtime.setPlaybackPosition(1500);
+        expect(runtime.getControlSnapshot().lyricLineIndex).toBe(1);
+        runtime.setPlaybackPosition(100);
+        expect(runtime.getControlSnapshot().lyricLineIndex).toBe(0);
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 60_000);
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 60_100);
+        const snapshot = runtime.getControlSnapshot();
+        expect(snapshot.lyricLineIndex).toBe(0);
+        expect(Number.isFinite(snapshot.confidenceEntropy)).toBe(true);
+        runtime.dispose();
+    });
+
+    it('setPlaybackPosition 非法输入 Fail-Fast，getControlSnapshot 支持显式定位', () => {
+        const lyrics = createLyricsFlat([
+            { startMs: 0, endMs: 1000, text: '第一句' },
+            { startMs: 1000, endMs: 2000, text: '第二句' },
+        ]);
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, lyrics });
+        expect(() => runtime.setPlaybackPosition(Number.NaN)).toThrow(FoliaContractError);
+        expect(() => runtime.setPlaybackPosition(-1)).toThrow(FoliaContractError);
+        expect(runtime.getControlSnapshot(1500).lyricLineIndex).toBe(1);
+        expect(() => runtime.getControlSnapshot(Number.NaN)).toThrow(FoliaContractError);
+        expect(() => runtime.getControlSnapshot(-1)).toThrow(FoliaContractError);
+        runtime.dispose();
+    });
+
+    it('stateTargets 构造期校验长度与有限性，合法覆写生效', () => {
+        expect(() => createFoliaCoreRuntime({ stateTargets: [[1, 2, 3, 4, 5]] })).toThrow(FoliaContractError);
+        expect(() => createFoliaCoreRuntime({
+            stateTargets: [
+                [1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1], [1, 1, 1, 1, 1], [1, 1, 1, 1, Number.NaN],
+            ],
+        })).toThrow(FoliaContractError);
+        const rows = Array.from({ length: 6 }, (_unused, s) => [0.1 * (s + 1), 0.1, 0.1, 0.1, 30]);
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000, stateTargets: rows });
+        runtime.pushAudioFrame(sinePcm(64), 48_000, 1000);
+        expect(Number.isFinite(runtime.getControlSnapshot().controls[0])).toBe(true);
+        runtime.dispose();
+    });
+
+    it('dispose 幂等且拒绝全部新接口调用', () => {
+        const runtime = createFoliaCoreRuntime({ fftSize: 64, sampleRate: 48_000 });
+        runtime.dispose();
+        runtime.dispose();
+        expect(() => runtime.setControlTarget(0, 0.5)).toThrow(FoliaContractError);
+        expect(() => runtime.setControlTargets([1, 2, 3, 4, 5])).toThrow(FoliaContractError);
+        expect(() => runtime.clearControlTargetOverride()).toThrow(FoliaContractError);
+        expect(() => runtime.setPlaybackPosition(100)).toThrow(FoliaContractError);
+        expect(() => runtime.getControlSnapshot(100)).toThrow(FoliaContractError);
     });
 });
