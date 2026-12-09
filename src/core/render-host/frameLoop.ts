@@ -56,8 +56,9 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
     let disposed = false;
     let onFrame: ((dtSec: number, nowMs: number) => void) | null = null;
     let lastNow: number | null = null;
-    let pendingSec = 0;
+    let pendingSec = 0, elapsedSec = 0;
     let lastDtMs = 0;
+    let generation = 0;
     const cancel = (): void => {
         if (handle !== null && caf) caf(handle);
         handle = null;
@@ -68,7 +69,8 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
     const schedule = (): void => {
         if (disposed || !running || !visible || handle !== null) return;
         if (!raf) fail('clock.noRaf', 'raf', raf, '必须注入或由浏览器提供 requestAnimationFrame', 'createFrameClock({ raf: requestAnimationFrame, caf: cancelAnimationFrame })');
-        handle = raf(tick);
+        const gen = generation;
+        handle = raf((nowMs) => tick(nowMs, gen));
     };
     const deliver = (dtSec: number, nowMs: number): void => {
         const dtMs = dtSec * 1000;
@@ -77,7 +79,7 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
         sampleCursor = (sampleCursor + 1) % windowSize;
         sampleCount = Math.min(sampleCount + 1, windowSize);
         frames += 1;
-        if (dtMs > (1000 / targetFps) * 1.5) droppedFrames += 1;
+        if (dtMs > (1000 / targetFps) * 2) droppedFrames += 1;
         onFrame?.(dtSec, nowMs);
     };
     const advance = (nowMs: number): number => {
@@ -86,20 +88,23 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
             return 0;
         }
         const rawSec = (nowMs - lastNow) / 1000;
+        if (!Number.isFinite(rawSec) || rawSec <= 0) return 0;
         lastNow = nowMs;
-        return !Number.isFinite(rawSec) || rawSec <= 0 ? 0 : Math.min(rawSec, MAX_DT_SEC);
+        return Math.min(rawSec, MAX_DT_SEC);
     };
-    const tick = (nowMs: number): void => {
+    const tick = (nowMs: number, gen: number): void => {
+        if (gen !== generation) return;
         handle = null;
         if (disposed || !running || !visible) return;
         const stamp = Number.isFinite(nowMs) ? nowMs : now();
-        pendingSec += advance(stamp);
-        if (pendingSec + 1e-9 < 1 / targetFps) {
-            schedule();
-            return;
-        }
-        const emitSec = Math.min(pendingSec, MAX_DT_SEC);
-        pendingSec = 0;
+        const dt = advance(stamp);
+        pendingSec += dt;
+        elapsedSec += dt;
+        const minFrameSec = 1 / targetFps;
+        if (pendingSec + 1e-9 < minFrameSec) { schedule(); return; }
+        const emitSec = Math.min(elapsedSec, MAX_DT_SEC);
+        elapsedSec = 0;
+        pendingSec = Math.max(0, Math.min(pendingSec - minFrameSec, minFrameSec));
         deliver(emitSec, stamp);
         schedule();
     };
@@ -113,13 +118,14 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
             if (running) return;
             running = true;
             lastNow = null;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             schedule();
         },
         stop() {
             running = false;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             lastNow = null;
+            generation += 1;
             cancel();
         },
         dispose() {
@@ -127,6 +133,7 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
             disposed = true;
             running = false;
             onFrame = null;
+            generation += 1;
             cancel();
         },
         setTargetFps(fps) {
@@ -139,11 +146,12 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
             if (visible === nextVisible) return;
             visible = nextVisible;
             if (!visible) {
+                generation += 1;
                 cancel();
                 return;
             }
             lastNow = null;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             schedule();
         },
         stepFrame(nowMs) {

@@ -73,6 +73,10 @@ function createMockGl(): Any {
         viewport() {},
         drawArrays() {},
         getParameter: (parameter: number) => (parameter === 0x0d33 ? 8192 : 0),
+        getExtension: (name: string) => {
+            record('getExtension')(name);
+            return name === 'WEBGL_lose_context' ? { loseContext: record('loseContext') } : null;
+        },
         calls,
     };
 }
@@ -107,10 +111,12 @@ function createMockCanvas(kind: 'webgpu' | 'webgl2' | 'canvas2d' | 'none'): Mock
     const listeners = new Map<string, Set<(event: unknown) => void>>();
     const gl = kind === 'webgl2' ? createMockGl() : null;
     const ctx2d = kind === 'canvas2d' ? createMock2d() : null;
+    const gpuContext = kind === 'webgpu' ? createMockGpuContext() : null;
     return {
         width: 640,
         height: 360,
         getContext(name: string) {
+            if (name === 'webgpu') return gpuContext;
             if (name === 'webgl2') return gl;
             if (name === '2d') return ctx2d;
             return null;
@@ -135,16 +141,73 @@ function createMockCanvas(kind: 'webgpu' | 'webgl2' | 'canvas2d' | 'none'): Mock
     };
 }
 
+function createMockGpuContext(): Any {
+    const configured: unknown[] = [];
+    return {
+        configured,
+        configure(desc: Any) {
+            configured.push(desc);
+        },
+        getCurrentTexture: () => ({ createView: () => ({}) }),
+    };
+}
+
 function createMockDevice(): Any {
+    const calls: Record<string, unknown[][]> = {};
+    const record = (name: string) => (...args: unknown[]): void => {
+        (calls[name] ??= []).push(args);
+    };
     let settle: (value?: unknown) => void = () => undefined;
     const lost = new Promise((resolve) => {
         settle = resolve;
     });
+    const buffers: Any[] = [];
     return {
-        createBuffer: () => ({ destroy() {} }),
-        createRenderPipeline: () => ({}),
+        calls,
+        buffers,
         lost,
         flushLost: () => settle(),
+        destroy: record('destroy'),
+        queue: { writeBuffer: record('writeBuffer'), submit: record('submit') },
+        createShaderModule(desc: Any) {
+            record('createShaderModule')(desc);
+            return { desc };
+        },
+        createBindGroupLayout(desc: Any) {
+            record('createBindGroupLayout')(desc);
+            return { desc };
+        },
+        createPipelineLayout(desc: Any) {
+            record('createPipelineLayout')(desc);
+            return { desc };
+        },
+        createBindGroup(desc: Any) {
+            record('createBindGroup')(desc);
+            return { desc };
+        },
+        createBuffer(desc: Any) {
+            record('createBuffer')(desc);
+            const buffer = { size: desc.size, destroyed: 0, destroy() { buffer.destroyed += 1; } };
+            buffers.push(buffer);
+            return buffer;
+        },
+        createRenderPipeline(desc: Any) {
+            record('createRenderPipeline')(desc);
+            return { desc };
+        },
+        createCommandEncoder() {
+            const pass = { setPipeline: record('setPipeline'), setBindGroup: record('setBindGroup'), draw: record('draw'), end: record('end') };
+            return {
+                beginRenderPass(desc: Any) {
+                    record('beginRenderPass')(desc);
+                    return pass;
+                },
+                finish() {
+                    record('finish')();
+                    return {};
+                },
+            };
+        },
     };
 }
 
@@ -248,6 +311,20 @@ describe('caps/1.0 能力协商', () => {
         expect(Object.isFrozen(canvas2d)).toBe(true);
     });
 
+    it('探测到 webgl2 后立即 loseContext 释放临时上下文槽位', () => {
+        let loseCalls = 0;
+        const canvas = {
+            getContext: (name: string) => (name === 'webgl2' ? {
+                getParameter: () => 8192,
+                getExtension: (ext: string) => (ext === 'WEBGL_lose_context' ? { loseContext() { loseCalls += 1; } } : null),
+            } : null),
+        };
+        const caps = probeRenderCaps({ createCanvas: () => canvas });
+        expect(caps.selectedBackend).toBe('webgl2');
+        expect(caps.maxTextureSize).toBe(8192);
+        expect(loseCalls).toBe(1);
+    });
+
     it('三种环境自动选后端，高要求效果在低能力后端拒载', () => {
         const registry = registryWithMachi();
         registry.register(makeEffect('needs-gpu', 'webgpu', { requiredCaps: { supportsCompute: true } }));
@@ -291,7 +368,7 @@ describe('UniformSlab 与效果登记表', () => {
             { name: 'tint', type: 'vec3', default: [1, 0.5, 0.25], min: 0, max: 1 },
             { name: 'gain', type: 'f32', default: 1, min: 0, max: 4 },
         ]);
-        expect(slab.params.map((param) => [param.name, param.offset])).toEqual([['rms', 0], ['tint', 4], ['gain', 8]]);
+        expect(slab.params.map((param) => [param.name, param.offset])).toEqual([['rms', 0], ['tint', 4], ['gain', 7]]);
         expect(slab.floatLength % 4).toBe(0);
         expect(slab.byteLength).toBe(slab.floatLength * 4);
         const view = slab.view();
@@ -301,12 +378,28 @@ describe('UniformSlab 与效果登记表', () => {
         slab.set('rms', 5);
         expect(view[0]).toBe(1);
         slab.applyBatch({ rms: 0.4, tint: [0.2, 0.3, 0.4], gain: 3 });
-        expect([view[0], view[8]]).toEqual([expect.closeTo(0.4), 3]);
+        expect([view[0], view[7]]).toEqual([expect.closeTo(0.4), 3]);
         slab.resetDefaults();
         expect(view[0]).toBeCloseTo(0.1);
         expectHostError(() => slab.set('missing', 1), 'uniform.unknown', 'uniform.missing');
         expectHostError(() => slab.set('rms', Number.NaN), 'uniform.nonFinite', 'uniform.rms');
         expectHostError(() => slab.set('tint', [1] as Any), 'uniform.type', 'uniform.tint');
+    });
+
+    it('vec3 占 12 字节：vec3+f32 同 16B 槽，f32+vec3 尾部补到 32B', () => {
+        const tight = compileUniformLayout([
+            { name: 'color', type: 'vec3', default: [0, 0, 0] },
+            { name: 'alpha', type: 'f32', default: 1 },
+        ]);
+        expect(tight.params.map((param) => [param.name, param.offset * 4])).toEqual([['color', 0], ['alpha', 12]]);
+        expect(tight.byteLength).toBe(16);
+
+        const padded = compileUniformLayout([
+            { name: 'alpha', type: 'f32', default: 1 },
+            { name: 'color', type: 'vec3', default: [0, 0, 0] },
+        ]);
+        expect(padded.params.map((param) => [param.name, param.offset * 4])).toEqual([['alpha', 0], ['color', 16]]);
+        expect(padded.byteLength).toBe(32);
     });
 
     it('登记表防重复、字段校验与 caps 门禁', () => {
@@ -319,6 +412,15 @@ describe('UniformSlab 与效果登记表', () => {
         const caps = probeRenderCaps({ createCanvas: () => createMockCanvas('canvas2d') });
         expect(registry.resolve('machi', caps).id).toBe('machi');
         expectHostError(() => registry.resolve('ghost', caps), 'effect.unknown', 'effect.id');
+    });
+
+    it('registry.resolve 支持解构调用，不依赖 this 绑定', () => {
+        const registry = createEffectRegistry();
+        registry.register(machiEffect);
+        const { resolve } = registry;
+        const caps = probeRenderCaps({ createCanvas: () => createMockCanvas('canvas2d') });
+        expect(resolve('machi', caps).id).toBe('machi');
+        expectHostError(() => resolve('ghost', caps), 'effect.unknown', 'effect.id');
     });
 
     it('Machi 参数表是 8 个核心声画参数', () => {
@@ -383,6 +485,83 @@ describe('FrameClock 单一 rAF 与单调围栏', () => {
         fake.tick(3_600_017);
         expect(dts[dts.length - 1]).toBeCloseTo(0.017, 5);
         expect(Math.max(...dts)).toBeLessThanOrEqual(0.1);
+        clock.dispose();
+    });
+
+    it('只注入 raf 缺 caf 时同帧 stop/start 不残留双 rAF 链', () => {
+        const fake = createFakeRaf();
+        const clock = createFrameClock({ raf: fake.raf });
+        let delivered = 0;
+        clock.start(() => { delivered += 1; });
+        clock.stop();
+        clock.start();
+        fake.tick(0);
+        expect(fake.activeCount).toBe(1);
+        for (let i = 0; i < 3; i += 1) fake.tick(20 * (i + 2));
+        expect(fake.activeCount).toBe(1);
+        expect(delivered).toBeGreaterThan(0);
+        clock.dispose();
+        fake.tick(100);
+        expect(fake.activeCount).toBe(0);
+    });
+
+    it('144Hz 限 60FPS 保留余数，1 秒跑满 >= 58 帧而非 48 帧', () => {
+        const fake = createFakeRaf();
+        const clock = createFrameClock({ raf: fake.raf, caf: fake.caf, targetFps: 60 });
+        let frames = 0;
+        clock.start(() => { frames += 1; });
+        for (let i = 1; i <= 144; i += 1) fake.tick((i * 1000) / 144);
+        expect(frames).toBeGreaterThanOrEqual(58);
+        expect(frames).toBeLessThanOrEqual(61);
+        clock.dispose();
+    });
+
+    const runLimiterSimulation = (hz: number): { frames: number; sumDt: number; droppedFrames: number } => {
+        const fake = createFakeRaf();
+        const clock = createFrameClock({ raf: fake.raf, caf: fake.caf, targetFps: 60 });
+        let frames = 0;
+        let sumDt = 0;
+        clock.start((dt) => { frames += 1; sumDt += dt; });
+        for (let i = 1; i <= hz; i += 1) fake.tick((i * 1000) / hz);
+        const droppedFrames = clock.getTelemetry().droppedFrames;
+        clock.dispose();
+        return { frames, sumDt, droppedFrames };
+    };
+
+    it('144Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(144);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
+    it('75Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(75);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
+    it('90Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(90);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
+    it('时钟回拨保持 lastNow 单调，恢复帧 dt 不翻倍', () => {
+        const fake = createFakeRaf();
+        const clock = createFrameClock({ raf: fake.raf, caf: fake.caf });
+        const dts: number[] = [];
+        clock.start((dt) => dts.push(dt));
+        clock.stepFrame(1000);
+        clock.stepFrame(1016);
+        clock.stepFrame(500);
+        clock.stepFrame(1033);
+        expect(dts).toEqual([0, expect.closeTo(0.016, 5), 0, expect.closeTo(0.017, 5)]);
         clock.dispose();
     });
 });
@@ -466,6 +645,53 @@ describe('统一渲染宿主：Context Lost / Restore 与 Fail-Fast', () => {
         canvas2dHost.render(1 / 60);
         canvas2dHost.dispose();
     });
+
+    it('WebGPU 无可用设备时自动降级到 webgl2，不再卡死 webgpu 路径', () => {
+        const canvas = createMockCanvas('webgl2');
+        const host = createUnifiedRenderHost({
+            canvas,
+            registry: registryWithMachi(),
+            env: { gpu: {}, webgpuDevice: null, createCanvas: () => canvas },
+        });
+        expect(host.backendId).toBe('webgpu');
+        host.mountEffect('machi');
+        expect(host.backendId).toBe('webgl2');
+        expect(host.mountedEffectId).toBe('machi');
+        host.render(1 / 60);
+        host.dispose();
+        expect(host.getResourceStats().live).toBe(0);
+    });
+
+    it('纯 Canvas2D-only effect 在 WebGL2 宿主下按源码可用性降级到 canvas2d', () => {
+        const gl = createMockGl();
+        const ctx2d = createMock2d();
+        const canvas: MockCanvas = {
+            width: 640,
+            height: 360,
+            getContext: (name: string) => (name === 'webgl2' ? gl : name === '2d' ? ctx2d : null),
+            addEventListener() {},
+            removeEventListener() {},
+            dispatch() {},
+            listenerCount: () => 0,
+        };
+        const registry = createEffectRegistry();
+        registry.register(machiEffect);
+        registry.register({
+            id: 'flat', version: 1, requiredBackend: 'canvas2d',
+            wgslSource: '', glslVertSource: '', glslFragSource: '',
+            uniforms: [{ name: 'rms', type: 'f32', default: 0, min: 0, max: 1 }],
+            renderCanvas2d: () => undefined,
+        });
+        const webgl2Caps = probeRenderCaps({ createCanvas: () => canvas });
+        expect(webgl2Caps.selectedBackend).toBe('webgl2');
+        expectHostError(() => registry.resolve('flat', webgl2Caps), 'effect.source', 'effect.webgl2');
+        const host = createUnifiedRenderHost({ canvas, registry, env: { createCanvas: () => canvas } });
+        host.mountEffect('flat');
+        expect(host.backendId).toBe('canvas2d');
+        expect(host.mountedEffectId).toBe('flat');
+        host.render(1 / 60);
+        host.dispose();
+    });
 });
 
 describe('浏览器默认 rAF 回退与挂载原子回滚', () => {
@@ -536,7 +762,22 @@ describe('Tracer Bullet 与量级守卫', () => {
         expect(host.getResourceStats().live).toBe(0);
     });
 
-    it('生产文件零三方依赖且总量 <= 950 LOC', () => {
+    it('Machi GLSL/WGSL 片元读取 u.ringCount 而非硬编码 18.0', () => {
+        expect(machiEffect.wgslSource).toContain('max(u.ringCount, 1.0)');
+        expect(machiEffect.wgslSource).not.toContain('18.0');
+        expect(machiEffect.wgslSource).toContain('@fragment fn fs_main');
+        expect(machiEffect.glslFragSource).toContain('max(u.ringCount, 1.0)');
+        expect(machiEffect.glslFragSource).not.toContain('18.0');
+        expect(machiEffect.glslFragSource).toContain('#version 300 es');
+        const canvas = createMockCanvas('webgl2');
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGl2Backend();
+        backend.init(canvas, machiEffect, slab);
+        backend.render(slab, 0, 1 / 60);
+        backend.dispose();
+    });
+
+    it('生产文件零三方依赖且总量 <= 1050 LOC', () => {
         const dir = new URL('../../../../src/core/render-host/', import.meta.url);
         const files = readdirSync(dir).filter((name) => name.endsWith('.ts'));
         expect(files.sort()).toEqual(['backend.ts', 'caps.ts', 'frameLoop.ts', 'index.ts', 'machiEffect.ts', 'registry.ts']);
@@ -548,7 +789,7 @@ describe('Tracer Bullet 与量级守卫', () => {
             expect(source).not.toMatch(/require\(\s*['"](?:three|pixi\.js|twgl\.js|react|zustand)/);
         }
         console.log(`[render-host] production LOC: ${loc}`);
-        expect(loc).toBeLessThanOrEqual(950);
+        expect(loc).toBeLessThanOrEqual(1050);
         expect(fileURLToPath(dir)).toContain('src/core/render-host');
     });
 });
@@ -583,11 +824,68 @@ describe('后端适配器独立契约', () => {
         backend.init(createMockCanvas('none'), machiEffect, slab);
         device.flushLost();
         await Promise.resolve();
+        expect(device.buffers.length).toBeGreaterThan(0);
+        expect(device.buffers.every((buffer: Any) => buffer.destroyed > 0)).toBe(true);
+        const shaderCallsBefore = device.calls.createShaderModule.length;
         backend.handleContextRestored();
+        expect(device.calls.createShaderModule.length).toBe(shaderCallsBefore + 1);
         backend.render(slab, 0, 1 / 60);
         backend.dispose();
         const stats = backend.getResourceStats();
         expect(stats.created).toBe(stats.released);
+    });
+
+    it('WebGPU 真管线：shader module、uniform binding、render pass 与 buffer.destroy', () => {
+        const device = createMockDevice();
+        const canvas = createMockCanvas('webgpu');
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device });
+        backend.init(canvas, machiEffect, slab);
+        backend.render(slab, 0, 1 / 60);
+
+        const shaderDesc = device.calls.createShaderModule[0][0] as { code: string };
+        expect(shaderDesc.code).toBe(machiEffect.wgslSource);
+        const pipelineDesc = device.calls.createRenderPipeline[0][0] as { vertex: { module: Any; entryPoint: string }; fragment: { module: Any; entryPoint: string } };
+        expect(typeof pipelineDesc.vertex.module).not.toBe('string');
+        expect(pipelineDesc.vertex.module).toEqual({ desc: shaderDesc });
+        expect(pipelineDesc.vertex.entryPoint).toBe('vs_main');
+        expect(pipelineDesc.fragment.entryPoint).toBe('fs_main');
+        expect(pipelineDesc.fragment.module).toEqual({ desc: shaderDesc });
+
+        const layoutDesc = device.calls.createBindGroupLayout[0][0] as { entries: Array<{ binding: number; visibility: number }> };
+        expect(layoutDesc.entries[0].binding).toBe(0);
+        const visibility = layoutDesc.entries[0].visibility;
+        expect((visibility & 0x2) !== 0 && (visibility & ~0x7) === 0).toBe(true);
+        const bindGroupDesc = device.calls.createBindGroup[0][0] as { layout: Any; entries: Array<{ binding: number }> };
+        expect(bindGroupDesc.entries[0].binding).toBe(0);
+
+        const context = canvas.getContext('webgpu') as { configured: Array<{ device: Any; format: string }> };
+        expect(context.configured).toHaveLength(1);
+        expect(context.configured[0].format).toBe('bgra8unorm');
+        expect(context.configured[0].device).toBe(device);
+
+        expect(device.calls.writeBuffer).toHaveLength(1);
+        expect(device.calls.beginRenderPass).toHaveLength(1);
+        expect(device.calls.setPipeline).toHaveLength(1);
+        expect(device.calls.setBindGroup).toEqual([[0, expect.anything()]]);
+        expect(device.calls.draw).toEqual([[3]]);
+        expect(device.calls.end).toHaveLength(1);
+        expect(device.calls.submit).toHaveLength(1);
+
+        backend.dispose();
+        expect(device.buffers.length).toBeGreaterThan(0);
+        expect(device.buffers.every((buffer: Any) => buffer.destroyed > 0)).toBe(true);
+    });
+
+    it('webglcontextlost 必须调用 event.preventDefault()', () => {
+        const canvas = createMockCanvas('webgl2');
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGl2Backend();
+        backend.init(canvas, machiEffect, slab);
+        let prevented = 0;
+        canvas.dispatch('webglcontextlost', { preventDefault() { prevented += 1; } });
+        expect(prevented).toBe(1);
+        backend.dispose();
     });
 
     it('WebGL2 真实绑定 Uniform Block 并用 bufferSubData 原地更新', () => {

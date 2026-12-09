@@ -79,7 +79,7 @@ class UniformSlabImpl {
                 if (value < min || value > max) fail('uniform.default', `uniforms[${index}].default`, value, `每个分量必须在 [${min}, ${max}] 内`, '调整 min/max 或默认值');
             }
             params.push(Object.freeze({ name: spec.name, type: spec.type, offset, components, min, max }));
-            cursor = offset + (spec.type === 'vec3' ? 4 : components);
+            cursor = offset + components;
         });
         this.floatLength = Math.ceil(cursor / 4) * 4;
         this.byteLength = this.floatLength * 4;
@@ -161,6 +161,11 @@ function validateEffect(desc: EffectDescriptor): EffectDescriptor {
 }
 export function createEffectRegistry(): EffectRegistry {
     const effects = new Map<string, EffectDescriptor>();
+    const get = (id: string): EffectDescriptor => {
+        const desc = effects.get(id);
+        if (!desc) fail('effect.unknown', 'effect.id', id, '已登记的效果 id', `可用效果: ${[...effects.keys()].join(', ') || '（空）'}`);
+        return desc;
+    };
     return {
         register(desc) {
             const frozen = validateEffect(desc);
@@ -170,15 +175,14 @@ export function createEffectRegistry(): EffectRegistry {
         has(id) {
             return effects.has(id);
         },
-        get(id) {
-            const desc = effects.get(id);
-            if (!desc) fail('effect.unknown', 'effect.id', id, '已登记的效果 id', `可用效果: ${[...effects.keys()].join(', ') || '（空）'}`);
-            return desc;
-        },
+        get,
         resolve(id, caps) {
-            const desc = this.get(id);
+            const desc = get(id);
             if (backendRank(caps.selectedBackend) < backendRank(desc.requiredBackend)) {
                 fail('effect.incompatible', 'effect.requiredBackend', { effect: id, required: desc.requiredBackend, selected: caps.selectedBackend }, `需要 ${desc.requiredBackend} 或更高能力后端`, `降级使用 requiredBackend 不高于 "${caps.selectedBackend}" 的效果`);
+            }
+            if (!SOURCE_REQUIREMENTS[caps.selectedBackend](desc)) {
+                fail('effect.source', `effect.${caps.selectedBackend}`, caps.selectedBackend, `${caps.selectedBackend} 后端需要该效果提供对应源码`, '补齐该后端源码，或让宿主降级到该效果支持的 canvas2d');
             }
             const need = desc.requiredCaps;
             if (need?.supportsCompute === true && !caps.supportsCompute) fail('effect.incompatible', 'effect.requiredCaps.supportsCompute', caps, '后端支持 compute', '关掉 compute 依赖或换支持 WebGPU 的环境');
