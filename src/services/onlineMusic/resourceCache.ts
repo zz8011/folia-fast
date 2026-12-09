@@ -174,7 +174,8 @@ export const getCachedSongCoverUrl = async (song: SongResult): Promise<string | 
             console.warn('[ResourceCache] Failed to write back legacy cover cache', {
                 url: redactSensitiveText(legacyUrl),
                 reason: redactSensitiveText(error instanceof Error ? error.message : String(error)),
-            }, error);
+                name: error instanceof Error ? error.name : undefined,
+            });
         }
         return legacyUrl;
     }

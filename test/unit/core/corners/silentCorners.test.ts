@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,15 +11,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FoliaContractError, md5Hex } from '@/core/kernel';
 import { getCachedCoverUrl, saveCoverBlob } from '@/services/coverCache';
 import { getCachedSongCoverUrl } from '@/services/onlineMusic/resourceCache';
+import { SentenceLayout } from '@/utils/lyrics/sentenceLayout';
 import type { SongResult } from '@/types';
 
-// test/unit/core/corners/silentCorners.test.ts
-// Wave 2B 封堵的五个静默失败角落，各配一条能红的负例：
-//   1. 零依赖 MD5 对 RFC 1321 权威向量、node:crypto 与 UTF-8 长串的忠实度，非字符串入参 Fail-Fast。
-//   2. 全仓守卫：src/ 与 electron/ 不得再出现 blueimp-md5 引用。
-//   3. resourceCache 旧封面回写面对超时 / 429 / 500 只降级不抛出。
-//   4. stageApi 的 JSON 载荷对原型污染键与 33 层深嵌套的入口拦截。
-//   5. aiTextClient 对半包 JSON / 空正文 / 429 的结构化诊断，且任何报错不得泄漏配置的密钥。
+// 静默失败角落的对抗回归：MD5 保真、零 blueimp-md5、缓存回写降级、Stage 载荷安全与 AI 报错脱敏。
 
 const require = createRequire(import.meta.url);
 const stageApi = require('../../../../electron/stageApi.cjs');
@@ -167,12 +165,37 @@ describe('resourceCache legacy cover write-back negatives', () => {
         expect(printed.some((line) => line.includes('Failed to write back legacy cover cache'))).toBe(true);
     });
 
+    it('never lets a raw Error object leak an unredacted token into console.warn args', async () => {
+        const secret = 'sk_live_abcdef123456';
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            throw new Error(`fetch failed token=${secret}`);
+        }));
+
+        await expect(getCachedSongCoverUrl(legacySong)).resolves.toBe(LEGACY_COVER_URL);
+        expect(printed.some((line) => line.includes('Failed to write back legacy cover cache'))).toBe(true);
+        expect(printed.some((line) => line.includes(secret))).toBe(false);
+    });
+
     it('writes the blob back under the primary key when the host answers ok', async () => {
         const blob = new Blob(['cover-bytes'], { type: 'image/jpeg' });
         vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, blob: async () => blob })));
 
         await expect(getCachedSongCoverUrl(legacySong)).resolves.toBe(LEGACY_COVER_URL);
         expect(saveCoverBlob).toHaveBeenCalledWith(PRIMARY_COVER_KEY, blob);
+    });
+
+    it('passes the 8000 ms AbortSignal.timeout signal straight into fetch', async () => {
+        const signal = new AbortController().signal;
+        const timeoutSpy = vi.mocked(AbortSignal.timeout).mockReturnValue(signal);
+        let fetchInit: RequestInit | undefined;
+        vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+            fetchInit = init;
+            return { ok: false, status: 500 };
+        }));
+
+        await expect(getCachedSongCoverUrl(legacySong)).resolves.toBe(LEGACY_COVER_URL);
+        expect(timeoutSpy).toHaveBeenCalledWith(8_000);
+        expect(fetchInit?.signal).toBe(signal);
     });
 });
 
@@ -284,5 +307,143 @@ describe('aiTextClient error diagnosis without credential leaks', () => {
         expect(error.message).toContain('***');
         expect(error.message).not.toContain(AI_KEY);
         expect(printed.filter((line) => line.includes(AI_KEY))).toEqual([]);
+    });
+
+    it('diagnoses a valid JSON "null" body as a structured error instead of a bare TypeError', async () => {
+        const customFetch = async () => ({ ok: true, status: 200, text: async () => 'null' });
+
+        const error = await ask(customFetch).catch((caught: unknown) => caught as Error & { code?: string; name?: string });
+
+        expect(error.name).toBe('AiJsonParseError');
+        expect(error.code).toBe('AI_RESPONSE_JSON_BODY_NOT_OBJECT');
+        expect(error.message).toContain('non-object JSON body');
+    });
+
+    it('does not mount the unredacted SyntaxError as the JSON parse diagnostic cause', async () => {
+        const body = `{"choices":[{"message":{"content":"half ${AI_KEY}`;
+        const customFetch = async () => ({ ok: true, status: 200, text: async () => body });
+
+        const error = await ask(customFetch).catch((caught: unknown) => caught as Error & { cause?: Error });
+
+        expect(error.cause).toBeInstanceOf(Error);
+        expect(error.cause!.message).not.toContain(AI_KEY);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6. stageApi 真实回环 HTTP：三个 JSON 入口对原型污染键与 "null" 顶层载荷返回 400
+// ---------------------------------------------------------------------------------------------
+
+describe('stageApi loopback rejects unsafe payloads', () => {
+    const getFreePort = (): Promise<number> => new Promise((resolve, reject) => {
+        const server = net.createServer();
+        server.listen(0, '127.0.0.1', () => {
+            const address = server.address();
+            if (!address || typeof address === 'string') {
+                server.close();
+                reject(new Error('Failed to resolve a free port.'));
+                return;
+            }
+            server.close((error) => (error ? reject(error) : resolve(address.port)));
+        });
+        server.on('error', reject);
+    });
+
+    const createStore = () => {
+        const values = new Map<string, unknown>();
+        return {
+            get: (key: string) => values.get(key),
+            has: (key: string) => values.has(key),
+            set: (key: string, value: unknown) => { values.set(key, value); },
+        };
+    };
+
+    it('returns 400 INVALID_STAGE_PAYLOAD_UNSAFE for __proto__ and 400 for "null"', async () => {
+        const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'folia-stage-corner-'));
+        const port = await getFreePort();
+        const store = createStore();
+        store.set('port', port);
+        const api = stageApi.createStageApi({
+            app: { getPath: () => tempRoot },
+            store,
+            getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: () => undefined } }),
+            stageModeEnabledSettingKey: 'enabled',
+            stageModeSourceSettingKey: 'source',
+            stageApiTokenSettingKey: 'token',
+            stageApiPortSettingKey: 'port',
+            defaultStageApiPort: port,
+            connectionFilePath: null,
+        });
+        await api.setStageEnabled(true);
+        const token = api.buildStageStatus().token as string;
+        const post = (route: string, body: string) => fetch(`http://127.0.0.1:${port}${route}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body,
+        });
+        try {
+            for (const route of ['/stage/player/search', '/stage/lyrics', '/stage/session']) {
+                const response = await post(route, '{"__proto__":{"polluted":true}}');
+                expect(response.status).toBe(400);
+                expect(await response.json()).toMatchObject({ code: 'INVALID_STAGE_PAYLOAD_UNSAFE' });
+            }
+            const nullResponse = await post('/stage/session', 'null');
+            expect(nullResponse.status).toBe(400);
+        } finally {
+            await api.stopStageServer();
+            await rm(tempRoot, { recursive: true, force: true });
+        }
+    });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 7. aiTextClient Gemini 报错脱敏与 sentenceLayout 分词器异常降级
+// ---------------------------------------------------------------------------------------------
+
+describe('aiTextClient Gemini redaction', () => {
+    it('redacts the configured Gemini key out of a 429 error', async () => {
+        const GEMINI_KEY = 'AIza-GEMINI_SECRET_KEY_12345678';
+        const store = { get: (key: string) => ({ AI_PROVIDER: 'gemini', GEMINI_API_KEY: GEMINI_KEY })[key] };
+        const customFetch = async () => ({
+            ok: false,
+            status: 429,
+            statusText: 'Too Many Requests',
+            text: async () => JSON.stringify({ error: { message: `quota exceeded for key ${GEMINI_KEY}` } }),
+        });
+
+        const error = await aiTextClient.runAiJsonCompletion({
+            store,
+            task: 'theme',
+            systemPrompt: 'system',
+            sourcePrompt: 'source',
+            customFetch,
+            timeoutMs: 20_000,
+        }).catch((caught: unknown) => caught as Error);
+
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).toContain('quota exceeded for key');
+        expect(error.message).not.toContain(GEMINI_KEY);
+        expect(printed.filter((line) => line.includes(GEMINI_KEY))).toEqual([]);
+    });
+});
+
+describe('sentenceLayout secondarySplit degrade', () => {
+    it('degrades safely and warns once when Intl.Segmenter iteration throws', () => {
+        const original = Intl.Segmenter;
+        const FakeSegmenter = class {
+            segment() {
+                return {
+                    [Symbol.iterator]() { throw new Error('segmenter iterator exploded'); },
+                };
+            }
+        };
+        Object.defineProperty(Intl, 'Segmenter', { value: FakeSegmenter, configurable: true, writable: true });
+        try {
+            const result = SentenceLayout.splitIntoSentences('abcd', 3);
+            expect(result.length).toBeGreaterThan(0);
+            expect(printed.filter((line) => line.includes('Intl.Segmenter degraded'))).toHaveLength(1);
+        } finally {
+            Object.defineProperty(Intl, 'Segmenter', { value: original, configurable: true, writable: true });
+        }
     });
 });

@@ -170,17 +170,18 @@ const redactAiErrorText = (text, apiKey) => {
  * credential-redacted preview of the body, and a stable error code, so a truncated or empty reply is
  * diagnosed instead of surfacing a bare SyntaxError (or, worse, silently returning null).
  */
-function describeAiJsonParseError(error, status, rawText, apiKey) {
+function describeAiJsonParseError(error, status, rawText, apiKey, provider = 'OpenAI compatible API') {
   const body = typeof rawText === 'string' ? rawText.trim() : '';
   const preview = redactAiErrorText(body, apiKey).slice(0, MAX_AI_JSON_ERROR_PREVIEW_CHARS);
   const diagnostic = new Error(body
-    ? `OpenAI compatible API returned unparseable JSON (status ${status}): "${preview}"`
-    : `OpenAI compatible API returned an empty body (status ${status})`);
+    ? `${provider} returned unparseable JSON (status ${status}): "${preview}"`
+    : `${provider} returned an empty body (status ${status})`);
   diagnostic.name = 'AiJsonParseError';
   diagnostic.code = 'AI_RESPONSE_JSON_PARSE_ERROR';
   diagnostic.status = status;
   diagnostic.preview = preview;
-  diagnostic.cause = error;
+  // 只挂脱敏后的 cause：V8 SyntaxError.message 可能带正文首段，绝不能把密钥片段原样透出。
+  diagnostic.cause = error instanceof Error ? new Error(redactAiErrorText(error.message, apiKey)) : undefined;
   return diagnostic;
 }
 
@@ -481,6 +482,14 @@ async function sendOpenAICompatible({ apiUrl, apiKey, adapter, body, customFetch
     }
   }
 
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    const diagnostic = new Error(`OpenAI compatible API returned a non-object JSON body (status ${response.status})`);
+    diagnostic.name = 'AiJsonParseError';
+    diagnostic.code = 'AI_RESPONSE_JSON_BODY_NOT_OBJECT';
+    diagnostic.status = response.status;
+    throw diagnostic;
+  }
+
   const choice = data.choices && data.choices[0];
   return {
     ok: true,
@@ -588,10 +597,33 @@ async function sendGemini({ apiKey, url, model, body, customFetch, timeoutMs, lo
   }
 
   let data;
-  try {
-    data = await response.json();
-  } catch (error) {
-    throw failure(error, 'Reading the response from Gemini');
+  if (typeof response.text === 'function') {
+    let rawText;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      throw failure(error, 'Reading the response from Gemini');
+    }
+    try {
+      data = JSON.parse(rawText);
+    } catch (error) {
+      throw describeAiJsonParseError(error, response.status, rawText, apiKey, 'Gemini');
+    }
+  } else {
+    // 只提供 json() 的 mock：保持原有的读超时语义。
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw failure(error, 'Reading the response from Gemini');
+    }
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    const diagnostic = new Error(`Gemini API returned a non-object JSON body (status ${response.status})`);
+    diagnostic.name = 'AiJsonParseError';
+    diagnostic.code = 'AI_RESPONSE_JSON_BODY_NOT_OBJECT';
+    diagnostic.status = response.status;
+    throw diagnostic;
   }
   if (log) {
     console.log(`[ai] gemini body complete in ${Date.now() - startedAt}ms total`);

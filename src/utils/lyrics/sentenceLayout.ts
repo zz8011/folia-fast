@@ -445,9 +445,17 @@ class SentenceLayout implements LyricLayoutUnit {
                 const semanticCandidates: { sentence: SentenceLayout; index: number; splitPos: number; score: number }[] = [];
 
                 for (const s of candidates) {
-                    let segments: ReturnType<Intl.Segmenter['segment']>;
+                    const wordPositions: { start: number; end: number }[] = [];
                     try {
-                        segments = segmenter.segment(s.text);
+                        // segment() 返回惰性迭代器：迭代阶段也可能抛错，遍历留在保护区内，失败只降级一次。
+                        const segments = segmenter.segment(s.text);
+                        let offset = 0;
+                        for (const seg of segments) {
+                            if (seg.isWordLike) {
+                                wordPositions.push({ start: offset, end: offset + seg.segment.length });
+                            }
+                            offset += seg.segment.length;
+                        }
                     } catch (error) {
                         // 预期降级：分词器对单个句子失败时跳过该候选，交给下面的伪随机兜底；只记一次，避免刷屏。
                         if (!segmenterDegraded) {
@@ -455,15 +463,6 @@ class SentenceLayout implements LyricLayoutUnit {
                             console.warn('[Lyrics] Intl.Segmenter degraded; skipping the semantic split for this line', error);
                         }
                         continue;
-                    }
-
-                    const wordPositions: { start: number; end: number }[] = [];
-                    let offset = 0;
-                    for (const seg of segments) {
-                        if (seg.isWordLike) {
-                            wordPositions.push({ start: offset, end: offset + seg.segment.length });
-                        }
-                        offset += seg.segment.length;
                     }
 
                     if (wordPositions.length >= 2) {

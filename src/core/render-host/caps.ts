@@ -147,7 +147,7 @@ export function probeRenderCaps(env?: RenderProbeEnv): Readonly<CapsDescriptor> 
     const gl = get('webgl2');
     if (gl) {
         const maxTextureSize = glMaxTexture(gl);
-        releaseGl(gl);
+        if (env?.createCanvas === undefined) releaseGl(gl);
         return validateCapsDescriptor({ format: CAPS_FORMAT, selectedBackend: 'webgl2', maxTextureSize, supportsCompute: false, supportsInstancing: true, maxDpr: dpr, fallbackReason: 'webgpu-unavailable' });
     }
     const drawn = get('2d');

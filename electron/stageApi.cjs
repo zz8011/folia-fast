@@ -1158,6 +1158,10 @@ function createStageApi({
         },
       });
     }
+    assertStageJsonPayloadSafe(payload);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw createStageValidationError('Stage session payload must be a JSON object.', 'INVALID_STAGE_SESSION_PAYLOAD');
+    }
     return {
       fields: {
         title: typeof payload.title === 'string' ? payload.title : '',
@@ -2157,6 +2161,10 @@ function createStageApi({
           },
         });
       }
+      assertStageJsonPayloadSafe(payload);
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw createStageValidationError('Stage lyrics payload must be a JSON object.', 'INVALID_STAGE_LYRICS_PAYLOAD');
+      }
 
       const { session: nextLyricsSession, coverUpload } = normalizeStageLyricsSessionPayload(payload);
       stageInputVersion += 1;
@@ -2221,6 +2229,7 @@ function createStageApi({
           },
         });
       }
+      assertStageJsonPayloadSafe(payload);
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw createStageValidationError('Stage lyrics clock payload must be a JSON object.', 'INVALID_STAGE_LYRICS_CLOCK');
       }

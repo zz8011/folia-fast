@@ -311,7 +311,7 @@ describe('caps/1.0 能力协商', () => {
         expect(Object.isFrozen(canvas2d)).toBe(true);
     });
 
-    it('探测到 webgl2 后立即 loseContext 释放临时上下文槽位', () => {
+    it('注入 env.createCanvas 的宿主画布不会被 loseContext 永久释放', () => {
         let loseCalls = 0;
         const canvas = {
             getContext: (name: string) => (name === 'webgl2' ? {
@@ -322,14 +322,34 @@ describe('caps/1.0 能力协商', () => {
         const caps = probeRenderCaps({ createCanvas: () => canvas });
         expect(caps.selectedBackend).toBe('webgl2');
         expect(caps.maxTextureSize).toBe(8192);
-        expect(loseCalls).toBe(1);
+        expect(loseCalls).toBe(0);
+    });
+
+    it('默认内部临时画布探测 webgl2 后仍 loseContext 释放上下文槽位', () => {
+        let loseCalls = 0;
+        const canvas = {
+            getContext: (name: string) => (name === 'webgl2' ? {
+                getParameter: () => 8192,
+                getExtension: (ext: string) => (ext === 'WEBGL_lose_context' ? { loseContext() { loseCalls += 1; } } : null),
+            } : null),
+        };
+        const originalDocument = (globalThis as Any).document;
+        (globalThis as Any).document = { createElement: () => canvas };
+        try {
+            const caps = probeRenderCaps();
+            expect(caps.selectedBackend).toBe('webgl2');
+            expect(loseCalls).toBe(1);
+        } finally {
+            if (originalDocument === undefined) delete (globalThis as Any).document;
+            else (globalThis as Any).document = originalDocument;
+        }
     });
 
     it('三种环境自动选后端，高要求效果在低能力后端拒载', () => {
         const registry = registryWithMachi();
         registry.register(makeEffect('needs-gpu', 'webgpu', { requiredCaps: { supportsCompute: true } }));
 
-        const webgpuCanvas = createMockCanvas('none');
+        const webgpuCanvas = createMockCanvas('webgpu');
         const webgpuHost = createUnifiedRenderHost({
             canvas: webgpuCanvas,
             registry,
@@ -625,9 +645,9 @@ describe('统一渲染宿主：Context Lost / Restore 与 Fail-Fast', () => {
     it('WebGPU 与 Canvas2D 后端同样能在丢失/恢复后回到可渲染状态', () => {
         const device = createMockDevice();
         const webgpuHost = createUnifiedRenderHost({
-            canvas: createMockCanvas('none'),
+            canvas: createMockCanvas('webgpu'),
             registry: registryWithMachi(),
-            env: { gpu: {}, webgpuDevice: device },
+            env: { gpu: {}, webgpuDevice: device, requestDevice: () => device },
         });
         webgpuHost.mountEffect('machi');
         webgpuHost.simulateContextLost();
@@ -690,6 +710,23 @@ describe('统一渲染宿主：Context Lost / Restore 与 Fail-Fast', () => {
         expect(host.backendId).toBe('canvas2d');
         expect(host.mountedEffectId).toBe('flat');
         host.render(1 / 60);
+        host.dispose();
+    });
+
+    it('坏 GLSL 在上下文锁定画布上仍抛 backend.shader，不被 canvas2dUnavailable 覆写', () => {
+        const badGl = createMockGl();
+        badGl.getShaderParameter = (_shader: Any, parameter: number) => parameter !== 3;
+        const canvas: MockCanvas = {
+            width: 640,
+            height: 360,
+            getContext: (name: string) => (name === 'webgl2' ? badGl : null),
+            addEventListener() {},
+            removeEventListener() {},
+            dispatch() {},
+            listenerCount: () => 0,
+        };
+        const host = createUnifiedRenderHost({ canvas, registry: registryWithMachi(), env: { createCanvas: () => canvas } });
+        expectHostError(() => host.mountEffect('machi'), 'backend.shader', 'glslVertSource');
         host.dispose();
     });
 });
@@ -820,8 +857,8 @@ describe('后端适配器独立契约', () => {
     it('WebGPU 设备丢失 promise 触发状态机恢复', async () => {
         const device = createMockDevice();
         const slab = compileUniformLayout(machiEffect.uniforms);
-        const backend = createWebGpuBackend({ device });
-        backend.init(createMockCanvas('none'), machiEffect, slab);
+        const backend = createWebGpuBackend({ device, requestDevice: () => device });
+        backend.init(createMockCanvas('webgpu'), machiEffect, slab);
         device.flushLost();
         await Promise.resolve();
         expect(device.buffers.length).toBeGreaterThan(0);
@@ -833,6 +870,45 @@ describe('后端适配器独立契约', () => {
         backend.dispose();
         const stats = backend.getResourceStats();
         expect(stats.created).toBe(stats.released);
+    });
+
+    it('WebGPU init 在 canvas 拿不到 webgpu 上下文时直接 Fail-Fast', () => {
+        const device = createMockDevice();
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device });
+        expectHostError(() => backend.init(createMockCanvas('none'), machiEffect, slab), 'backend.webgpuUnavailable', 'canvas');
+        backend.dispose();
+    });
+
+    it('WebGPU 失活后无重建工厂拒绝在旧设备上重跑 build', () => {
+        const device = createMockDevice();
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device });
+        backend.init(createMockCanvas('webgpu'), machiEffect, slab);
+        backend.handleContextLost();
+        const shaderCallsBefore = device.calls.createShaderModule.length;
+        expectHostError(() => backend.handleContextRestored(), 'backend.webgpuLost', 'device');
+        expect(device.calls.createShaderModule.length).toBe(shaderCallsBefore);
+        backend.dispose();
+    });
+
+    it('WebGPU 失活后经重建工厂换新设备并重新 configure+build', () => {
+        const oldDevice = createMockDevice();
+        const newDevice = createMockDevice();
+        const canvas = createMockCanvas('webgpu');
+        const slab = compileUniformLayout(machiEffect.uniforms);
+        const backend = createWebGpuBackend({ device: oldDevice, requestDevice: () => newDevice });
+        backend.init(canvas, machiEffect, slab);
+        backend.handleContextLost();
+        const oldShaderCalls = oldDevice.calls.createShaderModule.length;
+        backend.handleContextRestored();
+        expect(oldDevice.calls.createShaderModule.length).toBe(oldShaderCalls);
+        expect(newDevice.calls.createShaderModule.length).toBe(1);
+        const context = canvas.getContext('webgpu') as { configured: Array<{ device: unknown }> };
+        expect(context.configured.at(-1)?.device).toBe(newDevice);
+        backend.render(slab, 0, 1 / 60);
+        backend.dispose();
+        expect(backend.getResourceStats().created).toBe(backend.getResourceStats().released);
     });
 
     it('WebGPU 真管线：shader module、uniform binding、render pass 与 buffer.destroy', () => {

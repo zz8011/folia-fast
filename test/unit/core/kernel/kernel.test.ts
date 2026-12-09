@@ -550,6 +550,20 @@ describe('P2 debt regression: non-contract escapes, mutation kills and hardening
         expect(error.message).toContain('[object Object]');
     });
 
+    it('renders revoked proxies and throwing Symbol.toStringTag getters without a bare TypeError', () => {
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        const proxyError = capture(() => assertIntRange(proxy, 0, 10, { field: 'x' }));
+        expect(proxyError.code).toBe('INVALID_ARGUMENT');
+        expect(proxyError.message).toContain('[unprintable]');
+
+        const tagBomb = {};
+        Object.defineProperty(tagBomb, Symbol.toStringTag, { get() { throw new Error('toStringTag exploded'); } });
+        const tagError = capture(() => assertIntRange(tagBomb, 0, 10, { field: 'x' }));
+        expect(tagError.code).toBe('INVALID_ARGUMENT');
+        expect(tagError.message).toContain('[unprintable]');
+    });
+
     it('rejects non-string or blank action names with a structured error before lookup', async () => {
         const registry = createContractRegistry();
         registry.register({ name: 'ok', safety: [], validate: (input) => input, handler: () => ({}) });
@@ -717,6 +731,24 @@ describe('P2 debt regression: non-contract escapes, mutation kills and hardening
         expect((start!.state_before as { count: number }).count).toBe(1);
         expect((ok!.state_before as { count: number }).count).toBe(1);
         expect((ok!.state_after as { done: boolean }).done).toBe(true);
+    });
+
+    it('keeps invoke_error state_before at the pre-call snapshot when the handler mutates then throws', async () => {
+        const recorder = createFlightRecorder({ capacity: 16 });
+        const registry = createContractRegistry();
+        registry.register<{ count: number }, unknown>({
+            name: 'mutate.throw',
+            safety: ['readOnly'],
+            validate: (input) => input as { count: number },
+            handler: (validated) => {
+                validated.count = 99;
+                throw new Error('handler exploded');
+            },
+        });
+        await captureAsync(registry.invoke('mutate.throw', { count: 1 }, { recorder }));
+        const error = recorder.dumpRecent().find((entry) => entry.event === 'invoke_error');
+        expect(error).toBeDefined();
+        expect((error!.state_before as { count: number }).count).toBe(1);
     });
 
     it('preserves redacted stack and a bounded cause chain on Error snapshots', () => {
