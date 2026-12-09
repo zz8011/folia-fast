@@ -160,6 +160,8 @@ export class LibrarySoA {
     albums: CompactStringTable;
 
     private sizeValue = 0;
+    private idsSorted = true;
+    private seenIds = new Set<number>();
     private capacity: number;
     private index: Map<string, Uint32Array> | null = null;
     private docLengths: Uint32Array | null = null;
@@ -199,6 +201,7 @@ export class LibrarySoA {
         }
         checkSafeKeys(input);
         assertUint32(input.id, 'id');
+        if (this.seenIds.has(input.id)) fail('id', `id ${input.id} is already registered in this library`, 'Use a unique track id.', 'STATE_CONFLICT');
         assertString(input.title, 'title', false);
         assertString(input.artist, 'artist', true);
         assertString(input.album, 'album', true);
@@ -210,6 +213,7 @@ export class LibrarySoA {
 
         this.ensureCapacity(this.sizeValue + 1);
         const row = this.sizeValue;
+        if (row > 0 && input.id < this.ids[row - 1]) this.idsSorted = false;
         this.ids[row] = input.id;
         this.durationsSec[row] = input.durationSec;
         this.bpms[row] = input.bpm;
@@ -219,6 +223,7 @@ export class LibrarySoA {
         this.titles.append(input.title);
         this.artists.append(input.artist);
         this.albums.append(input.album);
+        this.seenIds.add(input.id);
         this.sizeValue += 1;
         return row;
     }
@@ -274,7 +279,7 @@ export class LibrarySoA {
             for (let i = 0; i < candCount; i += 1) {
                 const row = this.candRows[i];
                 const mask = tagMasks[row];
-                if ((mask & required) !== required) continue;
+                if (((mask & required) >>> 0) !== (required >>> 0)) continue;
                 if ((mask & excluded) !== 0) continue;
                 const bpm = bpms[row];
                 if (bpm < minBpm || bpm > maxBpm) continue;
@@ -284,15 +289,19 @@ export class LibrarySoA {
                 count += 1;
             }
         } else {
+            // 纯位掩码列裁剪：无 bpm/duration 过滤时热循环只读 tagMasks，不碰 bpms/durationsSec。
+            const rangeScan = filter.minBpm !== undefined || filter.maxBpm !== undefined || filter.minDurationSec !== undefined || filter.maxDurationSec !== undefined;
             count = 0;
             for (let row = 0; row < n; row += 1) {
                 const mask = tagMasks[row];
-                if ((mask & required) !== required) continue;
+                if (((mask & required) >>> 0) !== (required >>> 0)) continue;
                 if ((mask & excluded) !== 0) continue;
-                const bpm = bpms[row];
-                if (bpm < minBpm || bpm > maxBpm) continue;
-                const dur = durationsSec[row];
-                if (dur < minDur || dur > maxDur) continue;
+                if (rangeScan) {
+                    const bpm = bpms[row];
+                    if (bpm < minBpm || bpm > maxBpm) continue;
+                    const dur = durationsSec[row];
+                    if (dur < minDur || dur > maxDur) continue;
+                }
                 this.candRows[count] = row;
                 count += 1;
             }
@@ -303,7 +312,7 @@ export class LibrarySoA {
         }
         const result = out ?? new Uint32Array(count);
         for (let i = 0; i < count; i += 1) result[i] = this.ids[this.candRows[i]];
-        if (count > 1) result.subarray(0, count).sort();
+        if (count > 1 && (text !== null || !this.idsSorted)) result.subarray(0, count).sort();
         return out !== undefined ? result.subarray(0, count) : result;
     }
 
@@ -316,7 +325,7 @@ export class LibrarySoA {
         ranked.sort((a, b) => {
             const sa = this.candScores[a];
             const sb = this.candScores[b];
-            return sb - sa || a - b;
+            return sb - sa || this.ids[a] - this.ids[b];
         });
         const outCount = limit === undefined ? candCount : Math.min(limit, candCount);
         const result = new Uint32Array(outCount);

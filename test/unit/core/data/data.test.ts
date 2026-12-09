@@ -140,6 +140,41 @@ describe('LibrarySoA column store', () => {
         const err = capture(() => lib.addTrack({ id: 2, title: 'b', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 }));
         expect(err.code).toBe('STATE_CONFLICT');
     });
+
+    it('matches bit 31 masks without signed overflow in both scan paths', () => {
+        const lib = createLibrarySoA();
+        lib.addTrack({ id: 1, title: 'hit', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0x80000000, addedAtSec: 0 });
+        lib.addTrack({ id: 2, title: 'hit', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0x80000001, addedAtSec: 0 });
+        lib.addTrack({ id: 3, title: 'miss', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0x40000000, addedAtSec: 0 });
+        lib.buildIndex();
+        expect(Array.from(lib.query({ requiredMask: 0x80000000 }))).toEqual([1, 2]);
+        expect(Array.from(lib.query({ requiredMask: 0x80000000, text: 'hit' }))).toEqual([1, 2]);
+        expect(Array.from(lib.query({ requiredMask: 0x80000001 }))).toEqual([2]);
+    });
+
+    it('breaks BM25 ties by ascending track id', () => {
+        const lib = createLibrarySoA();
+        lib.addTrack({ id: 30, title: 'same', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 });
+        lib.addTrack({ id: 10, title: 'same', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 });
+        lib.addTrack({ id: 20, title: 'same', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 });
+        lib.buildIndex();
+        expect(Array.from(lib.search('same'))).toEqual([10, 20, 30]);
+    });
+
+    it('rejects duplicate track ids with STATE_CONFLICT', () => {
+        const lib = createLibrarySoA();
+        lib.addTrack({ id: 7, title: 'a', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 });
+        const err = capture(() => lib.addTrack({ id: 7, title: 'b', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, addedAtSec: 0 }));
+        expect(err.code).toBe('STATE_CONFLICT');
+    });
+
+    it('keeps out-of-order ids ascending in query results', () => {
+        const lib = createLibrarySoA();
+        lib.addTrack({ id: 9, title: 'a', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0b001, addedAtSec: 0 });
+        lib.addTrack({ id: 1, title: 'b', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0b001, addedAtSec: 0 });
+        lib.addTrack({ id: 5, title: 'c', artist: '', album: '', durationSec: 1, bpm: 120, gainDb: 0, tagMask: 0b001, addedAtSec: 0 });
+        expect(Array.from(lib.query({ requiredMask: 0b001 }))).toEqual([1, 5, 9]);
+    });
 });
 
 describe('100k AoS vs SoA benchmark', () => {
@@ -285,6 +320,13 @@ describe('LyricsFlat + monotonic cursor', () => {
         expect(flat.texts).toEqual(['hello', 'hello', 'world']);
     });
 
+    it('keeps timestamped empty LRC lines and truncates the previous endMs', () => {
+        const flat = parseLrcToFlat('[00:01.00]hello\n[00:02.00]\n[00:10.00]next');
+        expect(flat.texts).toEqual(['hello', '', 'next']);
+        expect(Array.from(flat.startMs)).toEqual([1000, 2000, 10000]);
+        expect(Array.from(flat.endMs)).toEqual([2000, 10000, 10000]);
+    });
+
     it('rejects invalid LRC timestamps, empty input, and oversized payloads', () => {
         expect(capture(() => parseLrcToFlat('[00:60.00]bad')).code).toBe('PARSE_ERROR');
         expect(capture(() => parseLrcToFlat('[00:99.99]bad')).code).toBe('PARSE_ERROR');
@@ -304,6 +346,30 @@ describe('LyricsFlat + monotonic cursor', () => {
         expect(capture(() => parseTtmlToFlat('<?xml version="1.0"?><!DOCTYPE tt [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><tt/>')).code).toBe('PARSE_ERROR');
         expect(capture(() => parseTtmlToFlat('<p begin="0s" end="1s">unclosed')).code).toBe('PARSE_ERROR');
         expect(capture(() => parseTtmlToFlat('<p begin="2s" end="1s">backwards</p>')).code).toBe('PARSE_ERROR');
+    });
+
+    it('accepts single-quoted attributes and case-insensitive <P> open tags', () => {
+        const flat = parseTtmlToFlat("<p begin='0s' end='1s'>one</p><P begin='1s' end='2s'>two</P>");
+        expect(flat.texts).toEqual(['one', 'two']);
+        expect(Array.from(flat.startMs)).toEqual([0, 1000]);
+        expect(Array.from(flat.endMs)).toEqual([1000, 2000]);
+    });
+
+    it('scans only real <p> open tags and skips pre/param/path/picture', () => {
+        const flat = parseTtmlToFlat('<pre begin="0s" end="1s">a</pre><param begin="1s" end="2s">b</param><path begin="2s" end="3s">c</path><picture begin="3s" end="4s">d</picture><p begin="4s" end="5s">ok</p>');
+        expect(flat.texts).toEqual(['ok']);
+        expect(flat.startMs[0]).toBe(4000);
+        expect(flat.endMs[0]).toBe(5000);
+    });
+
+    it('preserves CDATA literal text without tag stripping or entity decoding', () => {
+        const flat = parseTtmlToFlat('<p begin="0s" end="1s">A<![CDATA[B<C>&amp;D]]>E</p>');
+        expect(flat.texts).toEqual(['AB<C>&amp;DE']);
+    });
+
+    it('decodes entities in a single pass without double-decoding numeric refs', () => {
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">&#38;lt;</p>').texts[0]).toBe('&lt;');
+        expect(parseTtmlToFlat('<p begin="0s" end="1s">&#x26;#38;</p>').texts[0]).toBe('&#38;');
     });
 
     it('keeps __proto__ out of Object.prototype and rejects oversized TTML', () => {

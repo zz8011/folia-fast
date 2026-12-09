@@ -8,6 +8,12 @@ const MAX_TTML_BYTES = 1024 * 1024;
 const LRC_TIME_PATTERN = /\[(\d{1,3}):(\d{1,2})(?:\.(\d{2,3}))?\]/g;
 const TTML_TIME_HMS = /^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d{1,3})?)$/;
 const TTML_TIME_MINUTES = /^(\d+):(\d{1,2}(?:\.\d{1,3})?)$/;
+const XML_ENTITY_PATTERN = /&(?:#x([0-9a-fA-F]+);|#([0-9]+);|(lt|gt|quot|apos|amp);)/g;
+const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+const CDATA_PATTERN = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
+const XML_TAG_PATTERN = /<[^>]*>/g;
+const P_OPEN_PATTERN = /<p(?=[\s>/])/gi;
+const P_CLOSE_PATTERN = /<\/p>/gi;
 
 export interface LyricLine {
     startMs: number;
@@ -165,7 +171,6 @@ export function parseLrcToFlat(lrcText: string): LyricsFlat {
         const stamps = raw.match(LRC_TIME_PATTERN);
         if (stamps === null || stamps.length === 0) continue;
         const text = raw.replace(LRC_TIME_PATTERN, '').trim();
-        if (text === '') continue;
         for (const stamp of stamps) {
             const startMs = parseLrcStamp(stamp);
             lines.push({ startMs, endMs: startMs, text });
@@ -218,25 +223,17 @@ function parseTtmlTime(value: string): number {
 }
 
 function readAttr(tag: string, name: string): string | null {
-    const match = tag.match(new RegExp(`${name}\\s*=\\s*"([^"]*)"`, 'i'));
-    return match === null ? null : match[1];
+    const pattern = new RegExp(`(?:^|[\\s/])${name}\\s*=\\s*(["'])(.*?)\\1`, 'i');
+    const match = tag.match(pattern);
+    return match === null ? null : match[2];
 }
 
-function stripXmlTags(text: string): string {
+// 抽取 <p> 内容：CDATA 段原样保留字面文本，其余文本剥离嵌套标签并单趟实体解码。
+function extractTtmlText(content: string): string {
     let out = '';
-    let i = 0;
-    while (i < text.length) {
-        if (text[i] === '<') {
-            const close = text.indexOf('>', i);
-            if (close === -1) {
-                out += text.slice(i);
-                break;
-            }
-            i = close + 1;
-        } else {
-            out += text[i];
-            i += 1;
-        }
+    const parts = content.split(CDATA_PATTERN);
+    for (let i = 0; i < parts.length; i += 1) {
+        out += i % 2 === 0 ? decodeXmlEntities(parts[i].replace(XML_TAG_PATTERN, '')) : parts[i];
     }
     return out;
 }
@@ -249,17 +246,13 @@ function codePointFromReference(digits: string, radix: number): string {
     return String.fromCodePoint(value);
 }
 
-// 实体反转义：数值引用优先，&lt;/&gt; 等先解，&amp; 最后解，避免 &amp;lt; 被二次拆解成 <。
+// 实体单趟反转义：一次扫描同时处理数值与命名引用，解码产物不再二次解码。
 function decodeXmlEntities(text: string): string {
-    let out = text;
-    out = out.replace(/&#x([0-9a-fA-F]+);/g, (_match, hex: string) => codePointFromReference(hex, 16));
-    out = out.replace(/&#([0-9]+);/g, (_match, dec: string) => codePointFromReference(dec, 10));
-    out = out.replace(/&lt;/g, '<');
-    out = out.replace(/&gt;/g, '>');
-    out = out.replace(/&quot;/g, '"');
-    out = out.replace(/&apos;/g, "'");
-    out = out.replace(/&amp;/g, '&');
-    return out;
+    return text.replace(XML_ENTITY_PATTERN, (_match, hex: string | undefined, dec: string | undefined, named: string | undefined): string => {
+        if (hex !== undefined) return codePointFromReference(hex, 16);
+        if (dec !== undefined) return codePointFromReference(dec, 10);
+        return XML_NAMED_ENTITIES[named ?? ''] ?? _match;
+    });
 }
 
 // 纯状态机/词法扫描的零依赖 TTML 解析：拒 DTD/ENTITY（XXE 防线）、拒超长/未闭合/越界。
@@ -273,8 +266,10 @@ export function parseTtmlToFlat(xmlText: string): LyricsFlat {
     const lines: LyricLine[] = [];
     let pos = 0;
     while (pos < xmlText.length) {
-        const open = xmlText.indexOf('<p', pos);
-        if (open === -1) break;
+        P_OPEN_PATTERN.lastIndex = pos;
+        const openMatch = P_OPEN_PATTERN.exec(xmlText);
+        if (openMatch === null) break;
+        const open = openMatch.index;
         const tagEnd = xmlText.indexOf('>', open);
         if (tagEnd === -1) fail('xmlText', 'TTML <p> tag must close with >', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
         const tag = xmlText.slice(open, tagEnd + 1);
@@ -282,8 +277,10 @@ export function parseTtmlToFlat(xmlText: string): LyricsFlat {
             pos = tagEnd + 1;
             continue;
         }
-        const close = xmlText.indexOf('</p>', tagEnd + 1);
-        if (close === -1) fail('xmlText', 'TTML <p> element must be closed by </p>', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
+        P_CLOSE_PATTERN.lastIndex = tagEnd + 1;
+        const closeMatch = P_CLOSE_PATTERN.exec(xmlText);
+        if (closeMatch === null) fail('xmlText', 'TTML <p> element must be closed by </p>', '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
+        const close = closeMatch.index;
         const begin = readAttr(tag, 'begin');
         const end = readAttr(tag, 'end');
         if (begin === null || end === null) {
@@ -292,7 +289,7 @@ export function parseTtmlToFlat(xmlText: string): LyricsFlat {
         const beginMs = parseTtmlTime(begin);
         const endMs = parseTtmlTime(end);
         if (endMs < beginMs) fail('xmlText', `end time (${end}) must be >= begin time (${begin})`, '<p begin="0s" end="1s">词</p>', 'PARSE_ERROR');
-        const text = decodeXmlEntities(stripXmlTags(xmlText.slice(tagEnd + 1, close))).trim();
+        const text = extractTtmlText(xmlText.slice(tagEnd + 1, close)).trim();
         if (text !== '') lines.push({ startMs: beginMs, endMs: endMs, text });
         pos = close + 4;
     }
