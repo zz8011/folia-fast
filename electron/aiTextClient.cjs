@@ -154,6 +154,36 @@ function formatOpenAICompatibleErrorText(response, rawText) {
     : `OpenAI compatible API error (${response.status}): ${response.statusText}`;
 }
 
+const MAX_AI_JSON_ERROR_PREVIEW_CHARS = 200;
+
+// requestText.cjs 的 redactSecrets 会把 apiKey 整串替换；测试里的短 key（如 'k'）会把正文里的同名字母
+// 一起打码，反而看不清报错。这里先跑同一套模式（Bearer / x-goog-api-key / ?key=），再只对足够长的 key 整串替换。
+const MIN_AI_KEY_REDACT_LENGTH = 8;
+const redactAiErrorText = (text, apiKey) => {
+  const patterns = redactSecrets(text, '');
+  const key = typeof apiKey === 'string' ? apiKey : '';
+  return key.length >= MIN_AI_KEY_REDACT_LENGTH ? patterns.split(key).join('***') : patterns;
+};
+
+/**
+ * A 2xx body that is not one complete JSON document. The message carries the status, a bounded and
+ * credential-redacted preview of the body, and a stable error code, so a truncated or empty reply is
+ * diagnosed instead of surfacing a bare SyntaxError (or, worse, silently returning null).
+ */
+function describeAiJsonParseError(error, status, rawText, apiKey) {
+  const body = typeof rawText === 'string' ? rawText.trim() : '';
+  const preview = redactAiErrorText(body, apiKey).slice(0, MAX_AI_JSON_ERROR_PREVIEW_CHARS);
+  const diagnostic = new Error(body
+    ? `OpenAI compatible API returned unparseable JSON (status ${status}): "${preview}"`
+    : `OpenAI compatible API returned an empty body (status ${status})`);
+  diagnostic.name = 'AiJsonParseError';
+  diagnostic.code = 'AI_RESPONSE_JSON_PARSE_ERROR';
+  diagnostic.status = status;
+  diagnostic.preview = preview;
+  diagnostic.cause = error;
+  return diagnostic;
+}
+
 /**
  * Explains an empty completion instead of just reporting one.
  *
@@ -415,7 +445,7 @@ async function sendOpenAICompatible({ apiUrl, apiKey, adapter, body, customFetch
     return {
       ok: false,
       status: response.status,
-      errorText: formatOpenAICompatibleErrorText(response, rawText),
+      errorText: redactAiErrorText(formatOpenAICompatibleErrorText(response, rawText), apiKey),
       errorBody: rawText.slice(0, MAX_ERROR_BODY_CHARS),
     };
   }
@@ -429,10 +459,26 @@ async function sendOpenAICompatible({ apiUrl, apiKey, adapter, body, customFetch
   }
 
   let data;
-  try {
-    data = await response.json();
-  } catch (error) {
-    throw describeFetchFailure(error, timeoutMs, `Reading the response from ${redactUrl(apiUrl)}`);
+  if (typeof response.text === 'function') {
+    // 真实 Response（或提供 text() 的 mock）：先读原文再解析，半包 / 空正文都能给出截断脱敏预览。
+    let rawText;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      throw describeFetchFailure(error, timeoutMs, `Reading the response from ${redactUrl(apiUrl)}`);
+    }
+    try {
+      data = JSON.parse(rawText);
+    } catch (error) {
+      throw describeAiJsonParseError(error, response.status, rawText, apiKey);
+    }
+  } else {
+    // 只提供 json() 的 mock：保持原有的读超时语义。
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw describeFetchFailure(error, timeoutMs, `Reading the response from ${redactUrl(apiUrl)}`);
+    }
   }
 
   const choice = data.choices && data.choices[0];
@@ -536,7 +582,7 @@ async function sendGemini({ apiKey, url, model, body, customFetch, timeoutMs, lo
     return {
       ok: false,
       status: response.status,
-      errorText: `Gemini API error: ${response.status} ${response.statusText}${errText ? ` - ${errText}` : ''}`,
+      errorText: redactAiErrorText(`Gemini API error: ${response.status} ${response.statusText}${errText ? ` - ${errText}` : ''}`, apiKey),
       errorBody: errText.slice(0, MAX_ERROR_BODY_CHARS),
     };
   }

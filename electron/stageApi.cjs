@@ -65,6 +65,45 @@ class StageApiError extends Error {
   }
 }
 
+const STAGE_JSON_MAX_DEPTH = 32;
+const STAGE_UNSAFE_PAYLOAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// 递归校验 JSON 解析结果：最大嵌套深度 32 层，任何自身键为 __proto__ / constructor / prototype
+// 的对象一律拒绝。JSON.parse 自己不会污染原型，但下游一旦把载荷展开合并（spread、Object.assign、
+// 深拷贝）就可能踩中，所以在入口先拦。作为纯函数导出，单测可直接压测。
+const assertStageJsonPayloadSafe = (value, maxDepth = STAGE_JSON_MAX_DEPTH) => {
+  const walk = (node, depth, path) => {
+    if (node === null || typeof node !== 'object') return;
+    const level = depth + 1;
+    if (level > maxDepth) {
+      throw new StageApiError('Stage JSON payload nests deeper than the safety limit.', {
+        statusCode: 400,
+        code: 'INVALID_STAGE_PAYLOAD_UNSAFE',
+        details: { reason: 'depth-exceeded', maxDepth, depth: level, path: path || '/' },
+      });
+    }
+    if (Array.isArray(node)) {
+      for (let index = 0; index < node.length; index += 1) {
+        if (!(index in node)) continue;
+        walk(node[index], level, `${path}/${index}`);
+      }
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (STAGE_UNSAFE_PAYLOAD_KEYS.has(key)) {
+        throw new StageApiError(`Unsafe key "${key}" is not allowed in a Stage JSON payload.`, {
+          statusCode: 400,
+          code: 'INVALID_STAGE_PAYLOAD_UNSAFE',
+          details: { reason: 'unsafe-key', key, path: `${path}/${key}` },
+        });
+      }
+      walk(node[key], level, `${path}/${key}`);
+    }
+  };
+  walk(value, 0, '');
+  return value;
+};
+
 const normalizeStageText = (value) => (typeof value === 'string' ? value.trim() : '');
 
 // A bare numeric songId names a song of the local music service, as it always has.
@@ -1762,8 +1801,9 @@ function createStageApi({
 
   const readStageJsonPayload = async (req, errorMessage, errorCode) => {
     const requestBody = await readRequestBodyWithLimit(req, STAGE_JSON_BODY_LIMIT_BYTES);
+    let payload;
     try {
-      return JSON.parse(requestBody.toString('utf-8') || '{}');
+      payload = JSON.parse(requestBody.toString('utf-8') || '{}');
     } catch (error) {
       throw new StageApiError(errorMessage, {
         statusCode: 400,
@@ -1773,6 +1813,7 @@ function createStageApi({
         },
       });
     }
+    return assertStageJsonPayloadSafe(payload);
   };
 
   const handleStagePlayerSearchRequest = async (req, { deprecated = false } = {}) => {
@@ -2440,5 +2481,6 @@ function createStageApi({
 }
 
 module.exports = {
+  assertStageJsonPayloadSafe,
   createStageApi,
 };

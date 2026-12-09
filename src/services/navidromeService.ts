@@ -29,7 +29,7 @@ import {
     NavidromeCapabilities,
     NavidromeServerProfile,
 } from '../types/navidrome';
-import md5 from 'blueimp-md5';
+import { md5Hex } from '../core/kernel/md5';
 
 // LocalStorage key for config
 const CONFIG_KEY = 'navidrome_config';
@@ -136,7 +136,7 @@ const generateSalt = (): string => {
 const buildAuthParamsWithSalt = (config: NavidromeConfig, salt: string): URLSearchParams => {
     // Subsonic API: token = md5(password + salt) where password is the plain text password
     // config.passwordHash actually contains the plain password (see hashPassword function)
-    const token = md5(config.passwordHash + salt);
+    const token = md5Hex(config.passwordHash + salt);
 
     const params = new URLSearchParams();
     params.set('u', config.username);
@@ -161,7 +161,7 @@ export const clearStableUrlSaltCache = (): void => {
 };
 
 const getStableUrlAuthCacheKey = (config: NavidromeConfig): string => (
-    md5(JSON.stringify([config.serverUrl, config.username, config.passwordHash]))
+    md5Hex(JSON.stringify([config.serverUrl, config.username, config.passwordHash]))
 );
 
 const buildStableUrlAuthParams = (config: NavidromeConfig, scope: string): URLSearchParams => {

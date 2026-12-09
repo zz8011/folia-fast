@@ -3,3 +3,4 @@ export * from './errors.ts';
 export * from './schema.ts';
 export * from './log.ts';
 export * from './contract.ts';
+export * from './md5.ts';
