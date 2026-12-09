@@ -85,15 +85,8 @@ const { createExportFfmpegResolver } = require('./alphaExport/exportFfmpeg.cjs')
 const { registerAlphaExportIpc } = require('./alphaExport/alphaExportIpc.cjs');
 const { createLyricApi } = require('./lyricApi.cjs');
 const { createLocalCoverAssetStore, getLocalCoverAssetDirectory } = require('./localCoverAssets.cjs');
-const {
-  compareVersions,
-  getReleaseUrl,
-  getUpdateDiscoveryConfig,
-  getUpdateProviderConfig,
-  resolveReleaseChannel,
-} = require('./updateChannels.cjs');
-const { discoverUpdateVersion, settleWithin } = require('./updateCheckMirrors.cjs');
-const { createUpdateDownloadPhase } = require('./updateDownloadPhase.cjs');
+const { UPDATE_CHANNEL_SETTING_KEY, createAppUpdater } = require('./appUpdater.cjs');
+const { createObsBrowserSource } = require('./obsBrowserSource.cjs');
 const { createSourcePruneLimit, resolveCacheLimit, selectEvictions, sourceCacheEntries, sourceCacheEntryOf } = require('./audioCachePrune.cjs');
 const { removeAudioCacheFileOfSize } = require('./audioCacheRemove.cjs');
 const { createMediaCacheStore } = require('./mediaCacheStore.cjs');
@@ -2334,11 +2327,6 @@ const macDockMenu = createMacDockMenu({
 let remoteControlWindow = null;
 let appTray = null;
 let latestRemoteControlSnapshot = null;
-let obsBrowserSourceServer = null;
-let latestObsBrowserSourceConfig = null;
-let latestObsBrowserSourceClock = null;
-let latestObsBrowserSourceAudio = null;
-const obsBrowserSourceClients = new Set();
 let remoteControlAlwaysOnTop = false;
 let remoteControlSkipTaskbarEnabled = false;
 let remoteControlHideTitlebarEnabled = false;
@@ -2351,13 +2339,21 @@ let mainWindowClickThroughUnlockHover = false;
 let mainWindowClickThroughUnlockHoverTimer = null;
 let mainWindowSkipTaskbarEnabled = false;
 let videoExportWindowRestoreState = null;
+const obsBrowserSource = createObsBrowserSource({
+  store,
+  getMainWindow: () => mainWindow,
+  refreshBackgroundThrottling: () => backgroundThrottling.refresh(),
+  isDevRuntime: isElectronDevRuntime,
+  getDevServerOrigin,
+  distRoot: path.resolve(__dirname, '../dist'),
+});
 // The 后台节流 switch; refresh() wherever one of its stand-down reasons can change.
 const backgroundThrottling = createBackgroundThrottling({
   isEnabled: () => readStoredBoolean(BACKGROUND_THROTTLING_SETTING_KEY, false),
   getStandDownReason: () => {
     if (isWallpaperModeEnabled()) return 'wallpaper mode';
     if (videoExportWindowRestoreState) return 'video export';
-    if (obsBrowserSourceClients.size > 0) return 'OBS browser source';
+    if (obsBrowserSource.hasClients()) return 'OBS browser source';
     return null;
   },
 });
@@ -2367,13 +2363,6 @@ const videoExportFileWriter = createVideoExportFileWriter({ finalizeFile: finali
 // The ffmpeg of the transparent export (the user's choice in Settings, else a checked search), shared by
 // the host's own export and the mods' api.render.exportVideo.
 const exportFfmpegResolver = createExportFfmpegResolver({ store, appGetAppPath: () => app.getAppPath() });
-let autoUpdater = null;
-// The updater's own check of GitHub is running: its failure is handled where it was started (the
-// mirrors get asked), so the updater's 'error' event leaves the state alone meanwhile.
-let updaterCheckRunning = false;
-// The updater's requests have no working timeout in Electron (it hangs its timer on a 'socket' event
-// Electron's net requests never fire), so a stalled connection to GitHub would hold the check forever.
-const UPDATER_CHECK_TIMEOUT_MS = 20000;
 // Backed by the settings store so a handoff survives a full process relaunch (wallpaper mode)
 const windowPlaybackHandoffStore = createWindowPlaybackHandoffStore({
   storage: store,
@@ -2408,17 +2397,10 @@ const CACHE_DIRECTORY_SETTING_KEY = 'CACHE_DIRECTORY';
 // The 模型目录 earlier versions (up to 0.7.20) let the listener choose for automix's downloads. Never
 // written now; read once to offer deleting what is left there, then cleared (legacy-models-*).
 const LEGACY_MODELS_DIRECTORY_SETTING_KEY = 'MODELS_DIRECTORY';
-const ENABLE_UPDATE_CHECK_SETTING_KEY = 'ENABLE_UPDATE_CHECK';
-const ENABLE_AUTO_UPDATE_SETTING_KEY = 'ENABLE_AUTO_UPDATE';
-const UPDATE_CHANNEL_SETTING_KEY = 'UPDATE_CHANNEL';
-const LAST_SEEN_UPDATE_VERSION_SETTING_KEY = 'LAST_SEEN_UPDATE_VERSION';
 const STAGE_MODE_ENABLED_SETTING_KEY = 'STAGE_MODE_ENABLED';
 const STAGE_MODE_SOURCE_SETTING_KEY = 'STAGE_MODE_SOURCE';
 const STAGE_API_TOKEN_SETTING_KEY = 'STAGE_API_TOKEN';
 const STAGE_API_PORT_SETTING_KEY = 'STAGE_API_PORT';
-const OBS_BROWSER_SOURCE_ENABLED_SETTING_KEY = 'OBS_BROWSER_SOURCE_ENABLED';
-const OBS_BROWSER_SOURCE_TOKEN_SETTING_KEY = 'OBS_BROWSER_SOURCE_TOKEN';
-const OBS_BROWSER_SOURCE_PORT_SETTING_KEY = 'OBS_BROWSER_SOURCE_PORT';
 const LYRIC_API_ENABLED_SETTING_KEY = 'LYRIC_API_ENABLED';
 const DISCORD_RICH_PRESENCE_ENABLED_SETTING_KEY = 'DISCORD_RICH_PRESENCE_ENABLED';
 const MINIMIZE_TO_TRAY_SETTING_KEY = 'MINIMIZE_TO_TRAY';
@@ -2438,13 +2420,7 @@ const PREVENT_DISPLAY_SLEEP_DURING_PLAYBACK_SETTING_KEY = 'PREVENT_DISPLAY_SLEEP
 const MOD_SYSTEM_ENABLED_SETTING_KEY = 'MOD_SYSTEM_ENABLED';
 
 const DEFAULT_STAGE_API_PORT = 32107;
-const DEFAULT_OBS_BROWSER_SOURCE_PORT = 32108;
 const DEFAULT_LYRIC_API_PORT = 32109;
-const FOLIA_RELEASES_URL = 'https://github.com/chthollyphile/folia-major/releases';
-const FOLIA_GITHUB_REPOSITORY = {
-  owner: 'chthollyphile',
-  repo: 'folia-major',
-};
 const WINDOWS_APP_USER_MODEL_ID = 'top.izuna.foliamajor';
 const REMOTE_CONTROL_WINDOW_TITLE = 'Folia Remote';
 const WINDOW_PLAYBACK_HANDOFF_REQUEST_TIMEOUT_MS = 800;
@@ -2572,7 +2548,7 @@ function getPublicSettings() {
     // Shown only: it is written through folia-mods:set-community (a native confirmation), never save-settings.
     [COMMUNITY_MODS_SETTING_KEY]: readStoredBoolean(COMMUNITY_MODS_SETTING_KEY, false),
     [BACKGROUND_THROTTLING_SETTING_KEY]: readStoredBoolean(BACKGROUND_THROTTLING_SETTING_KEY, false),
-    [UPDATE_CHANNEL_SETTING_KEY]: getCurrentReleaseChannel().id,
+    [UPDATE_CHANNEL_SETTING_KEY]: appUpdater.getCurrentReleaseChannel().id,
     'enable_player_page_native_blur': NATIVE_BLUR_SUPPORTED && store.get('enable_player_page_native_blur') === true,
     'wallpaper_attach_mode': process.platform === 'win32' ? wallpaperWindowsAttachMode : null,
     [GPU_PREFERENCE_SETTING_KEY]: normalizeGpuPreference(store.get(GPU_PREFERENCE_SETTING_KEY)),
@@ -2582,60 +2558,6 @@ function getPublicSettings() {
     // Not a stored setting: whether always-on-top can take effect in this process at all.
     'window_always_on_top_supported': windowAlwaysOnTopSupported,
   };
-}
-
-function getConfiguredObsBrowserSourcePort() {
-  const storedPort = Number(store.get(OBS_BROWSER_SOURCE_PORT_SETTING_KEY));
-  if (Number.isInteger(storedPort) && storedPort > 0 && storedPort <= 65535) {
-    return storedPort;
-  }
-  return DEFAULT_OBS_BROWSER_SOURCE_PORT;
-}
-
-function isObsBrowserSourceEnabled() {
-  return Boolean(store.get(OBS_BROWSER_SOURCE_ENABLED_SETTING_KEY));
-}
-
-function getObsBrowserSourceToken({ generateIfMissing = false } = {}) {
-  const existing = store.get(OBS_BROWSER_SOURCE_TOKEN_SETTING_KEY);
-  if (typeof existing === 'string' && existing.trim()) {
-    return existing;
-  }
-
-  if (!generateIfMissing) {
-    return null;
-  }
-
-  const nextToken = crypto.randomBytes(32).toString('base64url');
-  store.set(OBS_BROWSER_SOURCE_TOKEN_SETTING_KEY, nextToken);
-  return nextToken;
-}
-
-function buildObsBrowserSourceUrl() {
-  const token = getObsBrowserSourceToken({ generateIfMissing: isObsBrowserSourceEnabled() });
-  if (!token) {
-    return null;
-  }
-
-  return `http://127.0.0.1:${getConfiguredObsBrowserSourcePort()}/obs?obs=1&token=${encodeURIComponent(token)}`;
-}
-
-function buildObsBrowserSourceStatus() {
-  const token = getObsBrowserSourceToken({ generateIfMissing: isObsBrowserSourceEnabled() });
-  return {
-    enabled: isObsBrowserSourceEnabled(),
-    port: getConfiguredObsBrowserSourcePort(),
-    token,
-    url: token ? buildObsBrowserSourceUrl() : null,
-    clientCount: obsBrowserSourceClients.size,
-  };
-}
-
-function broadcastObsBrowserSourceStatus() {
-  backgroundThrottling.refresh();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('obs-browser-source-status-changed', buildObsBrowserSourceStatus());
-  }
 }
 
 mainWindowSkipTaskbarEnabled = readStoredBoolean(HIDE_TASKBAR_ICON_SETTING_KEY, false);
@@ -3741,484 +3663,6 @@ async function fetchWithOptionalSystemProxy(url, options, useSystemProxy) {
   return ses.fetch(url, options);
 }
 
-function getUpdateCheckEnabled() {
-  const configured = store.get(ENABLE_UPDATE_CHECK_SETTING_KEY);
-  return configured === undefined ? true : Boolean(configured);
-}
-
-function getAutoUpdateEnabled() {
-  return Boolean(store.get(ENABLE_AUTO_UPDATE_SETTING_KEY));
-}
-
-function normalizeVersion(value) {
-  return typeof value === 'string' ? value.trim().replace(/^v/i, '') : '';
-}
-
-function getPackagedReleaseChannel() {
-  try {
-    const packageJsonPath = path.join(app.getAppPath(), 'package.json');
-    const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-    return packageJson.foliaReleaseChannel;
-  } catch {
-    return null;
-  }
-}
-
-function getCurrentReleaseChannel() {
-  return resolveReleaseChannel(
-    app.getVersion(),
-    store.get(UPDATE_CHANNEL_SETTING_KEY) || getPackagedReleaseChannel(),
-  );
-}
-
-function normalizeUpdateChannelSelection(value) {
-  const channel = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  return channel === 'realeco' || channel === 'limo' || channel === 'cielo' ? channel : null;
-}
-
-function getUpdateCheckSupportReason() {
-  return getCurrentReleaseChannel().updateEnabled ? null : 'channel';
-}
-
-function isUpdateCheckSupported() {
-  return getUpdateCheckSupportReason() === null;
-}
-
-function isDevUpdatePreviewEnabled() {
-  return process.env.ELECTRON_DEV === 'true' && process.env.FOLIA_DEV_UPDATE_PREVIEW === 'true';
-}
-
-// The preview's version as if GitHub could not be read and a mirror found it: the download then fails.
-function isDevUpdatePreviewGithubFailed() {
-  return isDevUpdatePreviewEnabled() && process.env.FOLIA_DEV_UPDATE_PREVIEW_GITHUB_FAILED === 'true';
-}
-
-// Builds a believable next patch version so the preview stays aligned with package metadata.
-function getDevUpdatePreviewVersion() {
-  const currentVersion = normalizeVersion(app.getVersion());
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(currentVersion);
-
-  if (!match) {
-    return '999.0.0';
-  }
-
-  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
-}
-
-function isAutoUpdaterSupported() {
-  return (
-    process.platform === 'win32' &&
-    isUpdateCheckSupported() &&
-    app.isPackaged &&
-    process.env.ELECTRON_DEV !== 'true' &&
-    process.env.NODE_ENV !== 'development'
-  );
-}
-
-function getAutoUpdateSupportReason() {
-  if (!getCurrentReleaseChannel().updateEnabled) {
-    return 'channel';
-  }
-  return process.platform === 'win32' ? null : 'system';
-}
-
-function isPackagedUpdateRuntime() {
-  return app.isPackaged && process.env.ELECTRON_DEV !== 'true' && process.env.NODE_ENV !== 'development';
-}
-
-// Which of the updater's downloads (only the changed blocks, or the whole installer) is running.
-const updateDownloadPhase = createUpdateDownloadPhase();
-let lastUpdateDownloadMode = null;
-
-const updateState = {
-  status: 'idle',
-  currentVersion: normalizeVersion(app.getVersion()),
-  availableVersion: null,
-  updateUrl: FOLIA_RELEASES_URL,
-  error: null,
-  lastCheckedAt: null,
-  downloadProgress: null,
-  // Where the last found version came from: 'github', or 'mirror' when GitHub could not be read and a
-  // public proxy answered instead. The updater can only download what it has read from GitHub itself.
-  checkedVia: null,
-  // The last request to GitHub for this update (the check, or the download) failed: the settings
-  // page then offers the two network drives up front.
-  githubFailed: false,
-};
-
-function getUpdateStatus() {
-  const availableVersion = updateState.availableVersion;
-  const isDevPreview = isDevUpdatePreviewEnabled();
-
-  return {
-    ...updateState,
-    supported: isDevPreview || isAutoUpdaterSupported(),
-    updateCheckSupported: isDevPreview || isUpdateCheckSupported(),
-    updateCheckSupportReason: isDevPreview ? null : getUpdateCheckSupportReason(),
-    platform: process.platform,
-    updateCheckEnabled: getUpdateCheckEnabled(),
-    autoUpdateEnabled: getAutoUpdateEnabled(),
-    autoUpdateSupported: isDevPreview || isAutoUpdaterSupported(),
-    autoUpdateSupportReason: isDevPreview ? null : getAutoUpdateSupportReason(),
-    lastSeenVersion: store.get(LAST_SEEN_UPDATE_VERSION_SETTING_KEY) || null,
-    updateSeen: Boolean(
-      availableVersion &&
-      store.get(LAST_SEEN_UPDATE_VERSION_SETTING_KEY) === availableVersion
-    ),
-  };
-}
-
-function publishUpdateStatus() {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return;
-  }
-
-  mainWindow.webContents.send('update-status-changed', getUpdateStatus());
-}
-
-function setUpdateState(patch) {
-  Object.assign(updateState, patch);
-  publishUpdateStatus();
-}
-
-// Load electron-updater lazily so updater failures don't block the main window.
-function ensureAutoUpdater() {
-  if (autoUpdater !== null) {
-    return autoUpdater;
-  }
-
-  try {
-    ({ autoUpdater } = require('electron-updater'));
-  } catch (error) {
-    console.error('[Updater] Failed to load electron-updater', error);
-    autoUpdater = false;
-  }
-
-  return autoUpdater || null;
-}
-
-function setupAutoUpdater() {
-  const updater = ensureAutoUpdater();
-  if (!updater) {
-    setUpdateState({
-      status: isAutoUpdaterSupported() ? 'error' : 'idle',
-      error: isAutoUpdaterSupported() ? 'Failed to initialize auto updater.' : null,
-      downloadProgress: null,
-    });
-    return;
-  }
-
-  updater.autoDownload = false;
-  if (getCurrentReleaseChannel().updateEnabled) {
-    configureAutoUpdaterChannel(updater);
-  }
-  updater.autoInstallOnAppQuit = false;
-
-  updater.on('checking-for-update', () => {
-    setUpdateState({ status: 'checking', error: null, downloadProgress: null });
-  });
-
-  updater.on('update-available', (info) => {
-    const version = normalizeVersion(info?.version);
-    updateDownloadPhase.setInstaller(info);
-    if (updateState.status !== 'downloading') {
-      // No download running: the next one, started by the updater itself when auto-update is on, is new.
-      updateDownloadPhase.restart();
-      lastUpdateDownloadMode = null;
-    }
-    setUpdateState({
-      status: 'available',
-      availableVersion: version || null,
-      updateUrl: getReleaseUrl(getCurrentReleaseChannel().id, version, FOLIA_RELEASES_URL),
-      error: null,
-      lastCheckedAt: Date.now(),
-      downloadProgress: null,
-      checkedVia: 'github',
-      githubFailed: false,
-    });
-  });
-
-  updater.on('update-not-available', () => {
-    setUpdateState({
-      status: 'latest',
-      availableVersion: null,
-      updateUrl: FOLIA_RELEASES_URL,
-      error: null,
-      lastCheckedAt: Date.now(),
-      downloadProgress: null,
-      checkedVia: 'github',
-      githubFailed: false,
-    });
-  });
-
-  updater.on('download-progress', (progress) => {
-    const { mode, fallback } = updateDownloadPhase.phaseOf(progress);
-    if (mode !== null && mode !== lastUpdateDownloadMode) {
-      console.info(fallback
-        ? '[Updater] Differential download failed, downloading the full installer'
-        : `[Updater] Downloading the update: ${mode}`);
-      lastUpdateDownloadMode = mode;
-    }
-    setUpdateState({
-      status: 'downloading',
-      error: null,
-      downloadProgress: {
-        percent: typeof progress.percent === 'number' ? progress.percent : 0,
-        transferred: progress.transferred,
-        total: progress.total,
-        mode,
-        fallback,
-      },
-      githubFailed: false,
-    });
-  });
-
-  updater.on('update-downloaded', (info) => {
-    setUpdateState({
-      status: 'downloaded',
-      availableVersion: normalizeVersion(info?.version) || updateState.availableVersion,
-      error: null,
-      downloadProgress: null,
-      githubFailed: false,
-    });
-  });
-
-  updater.on('error', (error) => {
-    if (updaterCheckRunning) {
-      return;
-    }
-    setUpdateState({
-      status: 'error',
-      error: error instanceof Error ? error.message : String(error),
-      downloadProgress: null,
-      githubFailed: true,
-    });
-  });
-}
-
-// Runs the updater's check of GitHub, waiting at most UPDATER_CHECK_TIMEOUT_MS for it. A check that
-// is given up on keeps running; the updater hands it to the next caller instead of starting another.
-function runUpdaterCheck(updater) {
-  updaterCheckRunning = true;
-  const check = Promise.resolve(updater.checkForUpdates()).finally(() => {
-    updaterCheckRunning = false;
-  });
-  return settleWithin(check, UPDATER_CHECK_TIMEOUT_MS, 'GitHub update check timed out.');
-}
-
-function configureAutoUpdaterChannel(updater) {
-  const releaseChannel = getCurrentReleaseChannel();
-  updater.channel = releaseChannel.updaterChannel;
-  updater.allowPrerelease = releaseChannel.allowPrerelease;
-
-  const providerConfig = getUpdateProviderConfig(releaseChannel, FOLIA_GITHUB_REPOSITORY);
-  if (providerConfig) {
-    updater.setFeedURL(providerConfig);
-  }
-}
-
-async function downloadAvailableUpdate() {
-  if (isDevUpdatePreviewEnabled()) {
-    setUpdateState(isDevUpdatePreviewGithubFailed()
-      ? { status: 'error', error: 'net::ERR_CONNECTION_RESET', downloadProgress: null, githubFailed: true }
-      : { status: 'downloaded', error: null, downloadProgress: null });
-    return getUpdateStatus();
-  }
-
-  if (!isAutoUpdaterSupported()) {
-    setUpdateState({ status: 'unsupported', error: null });
-    return getUpdateStatus();
-  }
-
-  const updater = ensureAutoUpdater();
-  if (!updater) {
-    setUpdateState({
-      status: 'error',
-      error: 'Failed to initialize auto updater.',
-      downloadProgress: null,
-    });
-    return getUpdateStatus();
-  }
-
-  if (!updateState.availableVersion) {
-    await checkForUpdates({ manual: true });
-  } else if (updateState.checkedVia === 'mirror') {
-    // The version came through a proxy: the updater downloads only against metadata it has read
-    // from GitHub itself, so it reads it now. Failing here leaves the found version and the drives.
-    try {
-      updater.autoDownload = false;
-      await runUpdaterCheck(updater);
-    } catch (error) {
-      console.warn('[Updater] GitHub still unreachable before download', error);
-      setUpdateState({
-        status: 'error',
-        error: error instanceof Error ? error.message : String(error),
-        downloadProgress: null,
-        githubFailed: true,
-      });
-    }
-  }
-
-  if (!updateState.availableVersion || updateState.checkedVia !== 'github') {
-    return getUpdateStatus();
-  }
-
-  try {
-    // The updater hands back the running download instead of starting another: only a new one starts over.
-    if (updateState.status !== 'downloading') {
-      updateDownloadPhase.restart();
-      lastUpdateDownloadMode = null;
-    }
-    setUpdateState({ status: 'downloading', error: null, downloadProgress: null });
-    await updater.downloadUpdate();
-  } catch (error) {
-    setUpdateState({
-      status: 'error',
-      error: error instanceof Error ? error.message : String(error),
-      downloadProgress: null,
-      githubFailed: true,
-    });
-  }
-
-  return getUpdateStatus();
-}
-
-async function checkForUpdates({ manual = false } = {}) {
-  if (isDevUpdatePreviewEnabled()) {
-    const availableVersion = getDevUpdatePreviewVersion();
-    setUpdateState({
-      status: 'available',
-      availableVersion,
-      updateUrl: getReleaseUrl(getCurrentReleaseChannel().id, availableVersion, FOLIA_RELEASES_URL),
-      error: null,
-      lastCheckedAt: Date.now(),
-      downloadProgress: null,
-      checkedVia: isDevUpdatePreviewGithubFailed() ? 'mirror' : 'github',
-      githubFailed: isDevUpdatePreviewGithubFailed(),
-    });
-    return getUpdateStatus();
-  }
-
-  if (!getUpdateCheckEnabled() && !manual) {
-    setUpdateState({ status: 'disabled', error: null, downloadProgress: null });
-    return getUpdateStatus();
-  }
-
-  if (!isUpdateCheckSupported()) {
-    setUpdateState({ status: 'unsupported', error: null, downloadProgress: null });
-    return getUpdateStatus();
-  }
-
-  if (!isPackagedUpdateRuntime()) {
-    setUpdateState({ status: 'idle', error: null, downloadProgress: null });
-    return getUpdateStatus();
-  }
-
-  if (!isAutoUpdaterSupported()) {
-    return checkForManualUpdateAvailability();
-  }
-
-  try {
-    const updater = ensureAutoUpdater();
-    if (!updater) {
-      throw new Error('Failed to initialize auto updater.');
-    }
-
-    updater.autoDownload = getAutoUpdateEnabled();
-    await runUpdaterCheck(updater);
-  } catch (error) {
-    // GitHub could not be read: the public proxies can still say whether there is a new version.
-    console.warn('[Updater] GitHub update check failed, asking the mirrors', error);
-    return checkForManualUpdateAvailability({ githubError: error });
-  }
-
-  return getUpdateStatus();
-}
-
-// Reads one update metadata file through its own session, so refreshing proxy state cannot interrupt
-// playback, provider requests or other live connections on the default one.
-async function readUpdateMetadataText(url, signal) {
-  const ses = session.fromPartition('folia-update-check');
-  const response = await ses.fetch(url, {
-    headers: {
-      Accept: 'text/yaml, text/plain',
-      'User-Agent': `Folia/${app.getVersion()}`,
-    },
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Update metadata request to ${new URL(url).host} failed: ${response.status} ${response.statusText}`);
-  }
-  return response.text();
-}
-
-// Finds the newest version without the updater: from GitHub, then from the public proxies when GitHub
-// cannot be read. `githubError` says the updater has just failed to read GitHub, which is not tried again.
-async function checkForManualUpdateAvailability({ githubError = null } = {}) {
-  const releaseChannel = getCurrentReleaseChannel();
-  const discovery = getUpdateDiscoveryConfig(releaseChannel, FOLIA_GITHUB_REPOSITORY);
-  if (!discovery) {
-    setUpdateState({ status: 'unsupported', error: null, availableVersion: null, downloadProgress: null });
-    return getUpdateStatus();
-  }
-
-  setUpdateState({ status: 'checking', error: null, downloadProgress: null });
-
-  let found = null;
-  try {
-    const ses = session.fromPartition('folia-update-check');
-    await ses.setProxy({ mode: 'system' });
-    await ses.forceReloadProxyConfig();
-    found = await discoverUpdateVersion({ githubUrl: discovery.url, readText: readUpdateMetadataText, githubError });
-  } catch (error) {
-    setUpdateState({
-      status: 'error',
-      error: error instanceof Error ? error.message : String(error),
-      lastCheckedAt: Date.now(),
-      downloadProgress: null,
-      githubFailed: true,
-    });
-    return getUpdateStatus();
-  }
-
-  const hasUpdate = compareVersions(found.version, app.getVersion()) > 0;
-  setUpdateState({
-    status: hasUpdate ? 'available' : 'latest',
-    availableVersion: hasUpdate ? found.version : null,
-    updateUrl: hasUpdate
-      ? getReleaseUrl(releaseChannel.id, found.version, FOLIA_RELEASES_URL)
-      : FOLIA_RELEASES_URL,
-    error: null,
-    lastCheckedAt: Date.now(),
-    downloadProgress: null,
-    checkedVia: found.via,
-    githubFailed: found.via === 'mirror',
-  });
-
-  return getUpdateStatus();
-}
-
-function markUpdateSeen(version) {
-  const normalizedVersion = normalizeVersion(version || updateState.availableVersion);
-
-  if (normalizedVersion) {
-    store.set(LAST_SEEN_UPDATE_VERSION_SETTING_KEY, normalizedVersion);
-  }
-
-  publishUpdateStatus();
-  return getUpdateStatus();
-}
-
-async function openUpdateReleasePage(version) {
-  const normalizedVersion = normalizeVersion(version || updateState.availableVersion);
-  const url = normalizedVersion
-    ? getReleaseUrl(getCurrentReleaseChannel().id, normalizedVersion, FOLIA_RELEASES_URL)
-    : updateState.updateUrl || FOLIA_RELEASES_URL;
-
-  await shell.openExternal(url);
-  return true;
-}
-
 // External links are restricted to http(s) before reaching shell.openExternal: any other scheme
 // would be handed to the OS as a protocol launch (file:// opens local paths, ms-settings: reaches
 // system panes, anything else depends on what the machine has registered). Scope, stated plainly:
@@ -4233,36 +3677,14 @@ const openExternalUrl = createExternalUrlOpener({
   onBlocked: () => console.warn('[main] blocked openExternal for a non-http(s) URL'),
 });
 
-function scheduleStartupUpdateCheck() {
-  if (isDevUpdatePreviewEnabled()) {
-    void checkForUpdates({ manual: true });
-    return;
-  }
-
-  if (!getUpdateCheckEnabled()) {
-    setUpdateState({ status: 'disabled', error: null });
-    return;
-  }
-
-  if (!isUpdateCheckSupported()) {
-    setUpdateState({ status: 'unsupported', error: null });
-    return;
-  }
-
-  if (!isPackagedUpdateRuntime()) {
-    setUpdateState({ status: 'idle', error: null });
-    return;
-  }
-
-  setTimeout(() => {
-    checkForUpdates().catch((error) => {
-      setUpdateState({
-        status: 'error',
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  }, 4500);
-}
+const appUpdater = createAppUpdater({
+  app,
+  store,
+  session,
+  loadAutoUpdater: () => require('electron-updater'),
+  openExternalUrl,
+  getMainWindow: () => mainWindow,
+});
 
 const { createNetworkRecorder } = require('./networkRecorder.cjs');
 const { registerLoginBackendIpc } = require('./loginBackendIpc.cjs');
@@ -4297,221 +3719,6 @@ function loadAppEntry(win, query = {}) {
   }
 
   win.loadFile(path.join(__dirname, '../dist/index.html'), { query });
-}
-
-function getStaticContentType(filePath) {
-  const extension = path.extname(filePath).toLowerCase();
-  if (extension === '.html') return 'text/html; charset=utf-8';
-  if (extension === '.js' || extension === '.mjs') return 'text/javascript; charset=utf-8';
-  if (extension === '.css') return 'text/css; charset=utf-8';
-  if (extension === '.json') return 'application/json; charset=utf-8';
-  if (extension === '.svg') return 'image/svg+xml';
-  if (extension === '.png') return 'image/png';
-  if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg';
-  if (extension === '.webp') return 'image/webp';
-  if (extension === '.woff2') return 'font/woff2';
-  if (extension === '.woff') return 'font/woff';
-  return 'application/octet-stream';
-}
-
-function sendObsJson(res, statusCode, payload) {
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(JSON.stringify(payload));
-}
-
-function sendObsText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
-  res.writeHead(statusCode, {
-    'Content-Type': contentType,
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(text);
-}
-
-function matchesObsBrowserSourceToken(requestUrl) {
-  const expectedToken = getObsBrowserSourceToken({ generateIfMissing: false });
-  if (!expectedToken) {
-    return false;
-  }
-  return requestUrl.searchParams.get('token') === expectedToken;
-}
-
-function sendObsEvent(res, eventName, payload) {
-  res.write(`event: ${eventName}\n`);
-  res.write(`data: ${JSON.stringify(payload)}\n\n`);
-}
-
-function sendSerializedObsEvent(res, eventName, serializedPayload) {
-  res.write(`event: ${eventName}\n`);
-  res.write(`data: ${serializedPayload}\n\n`);
-}
-
-function broadcastObsBrowserSourceEvent(eventName, payload) {
-  const serializedPayload = JSON.stringify(payload);
-  for (const client of Array.from(obsBrowserSourceClients)) {
-    sendSerializedObsEvent(client, eventName, serializedPayload);
-  }
-}
-
-function sendObsBrowserSourceBootstrapEvents(res) {
-  if (latestObsBrowserSourceConfig) {
-    sendObsEvent(res, 'config', latestObsBrowserSourceConfig);
-  }
-  if (latestObsBrowserSourceClock) {
-    sendObsEvent(res, 'clock', latestObsBrowserSourceClock);
-  }
-  if (latestObsBrowserSourceAudio) {
-    sendObsEvent(res, 'audio', latestObsBrowserSourceAudio);
-  }
-}
-
-async function serveObsStaticFile(req, res, pathname) {
-  const distRoot = path.resolve(__dirname, '../dist');
-  const normalizedPath = pathname === '/' || pathname === '/obs'
-    ? '/index.html'
-    : pathname;
-  const requestedPath = path.resolve(distRoot, `.${decodeURIComponent(normalizedPath)}`);
-
-  if (!requestedPath.startsWith(distRoot)) {
-    sendObsText(res, 403, 'Forbidden');
-    return;
-  }
-
-  try {
-    const stat = await fs.promises.stat(requestedPath);
-    if (!stat.isFile()) {
-      sendObsText(res, 404, 'Not found');
-      return;
-    }
-
-    res.writeHead(200, {
-      'Content-Type': getStaticContentType(requestedPath),
-      'Cache-Control': requestedPath.endsWith('index.html') ? 'no-store' : 'public, max-age=31536000, immutable',
-    });
-    fs.createReadStream(requestedPath).pipe(res);
-  } catch {
-    sendObsText(res, 404, 'Not found');
-  }
-}
-
-async function handleObsBrowserSourceHttpRequest(req, res) {
-  const requestUrl = new URL(req.url || '/', `http://127.0.0.1:${getConfiguredObsBrowserSourcePort()}`);
-  const pathname = requestUrl.pathname;
-
-  if (pathname === '/obs/health' && req.method === 'GET') {
-    sendObsJson(res, 200, buildObsBrowserSourceStatus());
-    return;
-  }
-
-  if (!isObsBrowserSourceEnabled()) {
-    sendObsJson(res, 503, { error: 'OBS browser source is disabled.' });
-    return;
-  }
-
-  if (pathname === '/obs/events' && req.method === 'GET') {
-    if (!matchesObsBrowserSourceToken(requestUrl)) {
-      sendObsJson(res, 401, { error: 'Unauthorized.' });
-      return;
-    }
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': '*',
-    });
-    res.write(': connected\n\n');
-    obsBrowserSourceClients.add(res);
-    sendObsBrowserSourceBootstrapEvents(res);
-    broadcastObsBrowserSourceStatus();
-
-    req.on('close', () => {
-      obsBrowserSourceClients.delete(res);
-      broadcastObsBrowserSourceStatus();
-    });
-    return;
-  }
-
-  if (pathname === '/obs' && req.method === 'GET') {
-    if (!matchesObsBrowserSourceToken(requestUrl)) {
-      sendObsJson(res, 401, { error: 'Unauthorized.' });
-      return;
-    }
-
-    if (isElectronDevRuntime()) {
-      const devUrl = new URL(getDevServerOrigin());
-      devUrl.searchParams.set('obs', '1');
-      devUrl.searchParams.set('token', requestUrl.searchParams.get('token') || '');
-      devUrl.searchParams.set('obsPort', String(getConfiguredObsBrowserSourcePort()));
-      res.writeHead(302, { Location: devUrl.toString() });
-      res.end();
-      return;
-    }
-  }
-
-  await serveObsStaticFile(req, res, pathname);
-}
-
-async function startObsBrowserSourceServerIfNeeded() {
-  if (!isObsBrowserSourceEnabled()) {
-    return;
-  }
-
-  getObsBrowserSourceToken({ generateIfMissing: true });
-  if (obsBrowserSourceServer) {
-    return;
-  }
-
-  obsBrowserSourceServer = http.createServer((req, res) => {
-    Promise.resolve(handleObsBrowserSourceHttpRequest(req, res)).catch((error) => {
-      console.error('[OBS] Unhandled browser source request failure.', error);
-      sendObsJson(res, 500, { error: 'Internal OBS browser source error.' });
-    });
-  });
-
-  await new Promise((resolve, reject) => {
-    obsBrowserSourceServer.once('error', reject);
-    obsBrowserSourceServer.listen(getConfiguredObsBrowserSourcePort(), '127.0.0.1', () => {
-      obsBrowserSourceServer.off('error', reject);
-      resolve();
-    });
-  });
-
-  console.log(`[OBS] Browser source listening on ${buildObsBrowserSourceUrl()}.`);
-  broadcastObsBrowserSourceStatus();
-}
-
-async function stopObsBrowserSourceServer() {
-  for (const client of Array.from(obsBrowserSourceClients)) {
-    client.end();
-  }
-  obsBrowserSourceClients.clear();
-
-  if (!obsBrowserSourceServer) {
-    broadcastObsBrowserSourceStatus();
-    return;
-  }
-
-  const server = obsBrowserSourceServer;
-  obsBrowserSourceServer = null;
-  await new Promise((resolve) => {
-    server.close(() => resolve());
-  });
-  broadcastObsBrowserSourceStatus();
-}
-
-async function syncObsBrowserSourceServerState() {
-  if (isObsBrowserSourceEnabled()) {
-    await startObsBrowserSourceServerIfNeeded();
-  } else {
-    await stopObsBrowserSourceServer();
-  }
-  return buildObsBrowserSourceStatus();
 }
 
 function isTransparentPlayerBackgroundEnabled() {
@@ -5652,14 +4859,14 @@ app.whenReady().then(async () => {
     callback('deny');
   });
 
-  setupAutoUpdater();
+  appUpdater.setup();
   try {
     await stageApi.startStageServerIfNeeded();
   } catch (error) {
     console.error('[Stage] Failed to start stage server during app startup', error);
   }
   try {
-    await startObsBrowserSourceServerIfNeeded();
+    await obsBrowserSource.startIfNeeded();
   } catch (error) {
     console.error('[OBS] Failed to start browser source server during app startup', error);
   }
@@ -5857,7 +5064,7 @@ app.whenReady().then(async () => {
   screen.on('display-added', scheduleWallpaperDisplaysChanged);
   screen.on('display-removed', scheduleWallpaperDisplaysChanged);
   screen.on('display-metrics-changed', scheduleWallpaperDisplaysChanged);
-  scheduleStartupUpdateCheck();
+  appUpdater.scheduleStartupCheck();
   voiceInputPauseMonitor.syncState();
 
   try {
@@ -6127,7 +5334,7 @@ ipcMain.handle('save-settings', firstParty('save-settings', (event, key, value) 
 
   let nextValue = value;
   if (key === UPDATE_CHANNEL_SETTING_KEY) {
-    const channel = normalizeUpdateChannelSelection(value);
+    const channel = appUpdater.normalizeChannelSelection(value);
     if (!channel) {
       return getPublicSettings();
     }
@@ -6261,56 +5468,7 @@ ipcMain.handle('save-settings', firstParty('save-settings', (event, key, value) 
     }
   }
 
-  if (key === ENABLE_UPDATE_CHECK_SETTING_KEY) {
-    if (Boolean(nextValue)) {
-      checkForUpdates().catch((error) => {
-        setUpdateState({
-          status: 'error',
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    } else {
-      setUpdateState({ status: 'disabled', error: null, availableVersion: null, downloadProgress: null, checkedVia: null, githubFailed: false });
-    }
-  }
-
-  if (key === ENABLE_AUTO_UPDATE_SETTING_KEY) {
-    publishUpdateStatus();
-    if (Boolean(nextValue) && updateState.availableVersion) {
-      downloadAvailableUpdate().catch((error) => {
-        setUpdateState({
-          status: 'error',
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    }
-  }
-
-  if (key === UPDATE_CHANNEL_SETTING_KEY) {
-    const updater = ensureAutoUpdater();
-    if (updater) {
-      configureAutoUpdaterChannel(updater);
-    }
-
-    setUpdateState({
-      status: getUpdateCheckEnabled() && isUpdateCheckSupported() ? 'idle' : 'unsupported',
-      availableVersion: null,
-      updateUrl: FOLIA_RELEASES_URL,
-      error: null,
-      downloadProgress: null,
-      checkedVia: null,
-      githubFailed: false,
-    });
-
-    if (getUpdateCheckEnabled() && isPackagedUpdateRuntime() && isUpdateCheckSupported()) {
-      checkForUpdates().catch((error) => {
-        setUpdateState({
-          status: 'error',
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    }
-  }
+  appUpdater.onSettingSaved(key, nextValue);
 
   if (key === HIDE_TASKBAR_ICON_SETTING_KEY) {
     setMainWindowSkipTaskbarEnabled(nextValue);
@@ -6477,19 +5635,19 @@ ipcMain.handle('legacy-models-open', firstParty('legacy-models-open', async () =
 }));
 
 ipcMain.handle('updates-get-status', () => {
-  return getUpdateStatus();
+  return appUpdater.getStatus();
 });
 
 ipcMain.handle('updates-check', firstParty('updates-check', () => {
-  return checkForUpdates({ manual: true });
+  return appUpdater.checkForUpdates({ manual: true });
 }));
 
 ipcMain.handle('updates-mark-seen', firstParty('updates-mark-seen', (event, version) => {
-  return markUpdateSeen(version);
+  return appUpdater.markUpdateSeen(version);
 }));
 
 ipcMain.handle('updates-open-release-page', firstParty('updates-open-release-page', (event, version) => {
-  return openUpdateReleasePage(version);
+  return appUpdater.openReleasePage(version);
 }));
 
 ipcMain.handle('open-external-url', firstParty('open-external-url', (event, url) => {
@@ -6497,12 +5655,11 @@ ipcMain.handle('open-external-url', firstParty('open-external-url', (event, url)
 }));
 
 ipcMain.handle('updates-download', firstParty('updates-download', () => {
-  return downloadAvailableUpdate();
+  return appUpdater.downloadAvailableUpdate();
 }));
 
 ipcMain.handle('updates-quit-and-install', firstParty('updates-quit-and-install', () => {
-  const updater = ensureAutoUpdater();
-  if (!isAutoUpdaterSupported() || !updater || updateState.status !== 'downloaded') {
+  if (!appUpdater.isReadyToInstall()) {
     return false;
   }
 
@@ -6513,8 +5670,7 @@ ipcMain.handle('updates-quit-and-install', firstParty('updates-quit-and-install'
     store.set(WALLPAPER_MODE_SETTING_KEY, false);
   }
 
-  updater.quitAndInstall(false, true);
-  return true;
+  return appUpdater.quitAndInstall();
 }));
 
 ipcMain.handle('get-audio-cache', firstParty('get-audio-cache', async (event, cacheKey) => {
@@ -6833,7 +5989,7 @@ ipcMain.handle('obs-browser-source-get-status', createSenderGuardedHandler({
   channel: 'obs-browser-source-get-status',
   // 主窗才有浏览器源这张设置页；远控窗用不到它，所以这里只认主窗。
   isTrusted: (event) => isTrustedMainWindowContents(event.sender),
-  handler: () => buildObsBrowserSourceStatus(),
+  handler: () => obsBrowserSource.buildStatus(),
 }));
 // On the payload: it carries the browser-source token and the full push URL. That token only feeds
 // the local browser-source overlay - display content, no account permissions, no secrets - so this
@@ -6846,8 +6002,7 @@ ipcMain.handle('obs-browser-source-set-enabled', async (event, enabled) => {
     throw new Error('Untrusted renderer attempted to toggle OBS browser source.');
   }
 
-  store.set(OBS_BROWSER_SOURCE_ENABLED_SETTING_KEY, Boolean(enabled));
-  return syncObsBrowserSourceServerState();
+  return obsBrowserSource.setEnabled(enabled);
 });
 
 ipcMain.handle('obs-browser-source-regenerate-token', (event) => {
@@ -6855,10 +6010,7 @@ ipcMain.handle('obs-browser-source-regenerate-token', (event) => {
     throw new Error('Untrusted renderer attempted to regenerate OBS browser source token.');
   }
 
-  const nextToken = crypto.randomBytes(32).toString('base64url');
-  store.set(OBS_BROWSER_SOURCE_TOKEN_SETTING_KEY, nextToken);
-  broadcastObsBrowserSourceStatus();
-  return buildObsBrowserSourceStatus();
+  return obsBrowserSource.regenerateToken();
 });
 
 ipcMain.handle('obs-browser-source-publish-config', (event, config) => {
@@ -6866,11 +6018,7 @@ ipcMain.handle('obs-browser-source-publish-config', (event, config) => {
     throw new Error('Untrusted renderer attempted to publish OBS browser source config.');
   }
 
-  latestObsBrowserSourceConfig = config || null;
-  if (latestObsBrowserSourceConfig) {
-    broadcastObsBrowserSourceEvent('config', latestObsBrowserSourceConfig);
-  }
-  return true;
+  return obsBrowserSource.publishConfig(config);
 });
 
 ipcMain.handle('obs-browser-source-publish-clock', (event, clock) => {
@@ -6878,11 +6026,7 @@ ipcMain.handle('obs-browser-source-publish-clock', (event, clock) => {
     throw new Error('Untrusted renderer attempted to publish OBS browser source clock.');
   }
 
-  latestObsBrowserSourceClock = clock || null;
-  if (latestObsBrowserSourceClock) {
-    broadcastObsBrowserSourceEvent('clock', latestObsBrowserSourceClock);
-  }
-  return true;
+  return obsBrowserSource.publishClock(clock);
 });
 
 ipcMain.handle('obs-browser-source-publish-audio', (event, audio) => {
@@ -6890,11 +6034,7 @@ ipcMain.handle('obs-browser-source-publish-audio', (event, audio) => {
     throw new Error('Untrusted renderer attempted to publish OBS browser source audio.');
   }
 
-  latestObsBrowserSourceAudio = audio || null;
-  if (latestObsBrowserSourceAudio) {
-    broadcastObsBrowserSourceEvent('audio', latestObsBrowserSourceAudio);
-  }
-  return true;
+  return obsBrowserSource.publishAudio(audio);
 });
 
 ipcMain.handle('lyric-api-get-status', (event) => {
