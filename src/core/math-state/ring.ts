@@ -173,18 +173,20 @@ export function circularMeanConfidence(
         const m = Math.min(n, weights.length);
         for (let i = 0; i < m; i += 1) {
             const w = weights[i];
+            if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(phases[i])) continue;
             sumCos += Math.cos(phases[i]) * w;
             sumSin += Math.sin(phases[i]) * w;
             sumW += w;
         }
     } else {
         for (let i = 0; i < n; i += 1) {
+            if (!Number.isFinite(phases[i])) continue;
             sumCos += Math.cos(phases[i]);
             sumSin += Math.sin(phases[i]);
+            sumW += 1;
         }
-        sumW = n;
     }
-    if (!Number.isFinite(sumW) || sumW === 0) return [0, 0];
+    if (!Number.isFinite(sumW) || sumW <= 0) return [0, 0];
     const r = Math.hypot(sumCos, sumSin) / sumW;
     const mean = Math.atan2(sumSin, sumCos);
     return [mean, r < 0 ? 0 : r > 1 ? 1 : r];

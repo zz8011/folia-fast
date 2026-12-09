@@ -191,7 +191,9 @@ export function createCtmcHmm(): CtmcHmm {
         const logZ = max + Math.log(sumExp);
         let h = 0;
         for (let s = 0; s < STATE_COUNT; s += 1) {
-            const pr = Math.exp(logJoint[s] - logZ);
+            const lp = logJoint[s] - logZ;
+            logPost[s] = lp;
+            const pr = Math.exp(lp);
             posterior[s] = pr;
             h -= pr * Math.log(pr + 1e-12);
         }

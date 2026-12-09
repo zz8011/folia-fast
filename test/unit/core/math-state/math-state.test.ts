@@ -7,6 +7,7 @@ import {
     createInPlaceFft,
     createCtmcHmm,
     createMathStateEngine,
+    advanceSpring,
     OBS_DIM,
     STATE_COUNT,
     STATE_LAYOUT,
@@ -325,5 +326,131 @@ describe('5. 吞吐与零分配微基准', () => {
         expect(t1 - t0).toBeLessThan(30_000);
         expect(posteriorSum(engine.state)).toBeCloseTo(1, 5);
         assertFinite(engine.state);
+    });
+});
+
+describe('6. PR3-R2 硬化：fail-closed / 序列围栏 / 无超调 / 圆权重防护', () => {
+    it('配置/目标/角频率非有限输入 fail-closed，整块 64 维零 NaN/Inf', () => {
+        const engine = createMathStateEngine({
+            tau: NaN,
+            omegaMin: NaN,
+            omegaMax: Infinity,
+            targets: [1, NaN, Infinity, -Infinity, 60],
+            initialX: [NaN, 1, 0.5, 0.5, 60],
+        });
+        engine.setTarget(0, NaN);
+        engine.setTargets([2, Infinity, NaN, 0.25, 120]);
+        const springX = new Float32Array([0, 0, 0.2, 0.9, 30]);
+        const springV = new Float32Array(5);
+        const springT = new Float32Array([1, 1, 0.5, 0.5, 60]);
+        advanceSpring(springX, springV, springT, NaN, NaN, NaN, NaN);
+        assertFinite(engine.state);
+        assertFinite(springX);
+        assertFinite(springV);
+        // 有效通道正确更新
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET]).toBe(2);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 3]).toBe(0.25);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 4]).toBe(120);
+        // 非法通道不受污染（回退默认值）
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 1]).toBe(1);
+        expect(engine.state[STATE_LAYOUT.CTRL_TARGET + 2]).toBe(0.5);
+        expect(engine.state[STATE_LAYOUT.CTRL_X]).toBe(1);
+        expect(engine.state[STATE_LAYOUT.CTRL_X + 4]).toBe(60);
+    });
+
+    it('乱序 resetTrackContext 拒收与时钟单调不倒流', () => {
+        const engine = createMathStateEngine();
+        const obs = STATE_MEANS.subarray(0, OBS_DIM);
+        engine.step(obs, 1000, 10);
+        engine.resetTrackContext(9, 500);
+        expect(engine.lastSeq).toBe(10);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(10);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(1000);
+        const snapshot = Array.from(engine.state);
+        engine.step(obs, 1100, 9);
+        expect(Array.from(engine.state)).toEqual(snapshot);
+        engine.resetTrackContext(11, 500);
+        expect(engine.lastSeq).toBe(11);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(11);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(1000);
+    });
+
+    it('扁平槽位 LAST_MONO_MS / SEQ 实时同步', () => {
+        const engine = createMathStateEngine();
+        const obs = STATE_MEANS.subarray(0, OBS_DIM);
+        engine.step(obs, 2000, 5);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(5);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(2000);
+        engine.step(obs, 2016, 6);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(6);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(2016);
+        engine.resetTrackContext(7, 2500);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(7);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(2500);
+        engine.resetTrackContext(8, 2400);
+        expect(engine.state[STATE_LAYOUT.SEQ]).toBe(8);
+        expect(engine.state[STATE_LAYOUT.LAST_MONO_MS]).toBe(2500);
+    });
+
+    it('logPost 与 posterior 数值一致（首步 DeepFocus 与重置后）', () => {
+        const engine = createMathStateEngine();
+        const obs = STATE_MEANS.subarray(0, OBS_DIM);
+        engine.step(obs, 1000, 1);
+        expect(engine.state[STATE_LAYOUT.POSTERIOR]).toBeGreaterThan(0.9);
+        for (let s = 0; s < STATE_COUNT; s += 1) {
+            expect(Math.abs(
+                Math.exp(engine.state[STATE_LAYOUT.LOG_POST + s]) - engine.state[STATE_LAYOUT.POSTERIOR + s],
+            )).toBeLessThan(1e-4);
+        }
+        engine.resetTrackContext(2, 1016);
+        for (let s = 0; s < STATE_COUNT; s += 1) {
+            expect(Math.abs(
+                Math.exp(engine.state[STATE_LAYOUT.LOG_POST + s]) - engine.state[STATE_LAYOUT.POSTERIOR + s],
+            )).toBeLessThan(1e-4);
+        }
+    });
+
+    it('熵突增无超调（正向 + 反向）', () => {
+        // 正向：x=0 → target=1，H=0 一步后 H=1 骤增
+        const xf = new Float32Array([0, 0, 0, 0, 0]);
+        const vf = new Float32Array(5);
+        const tf = new Float32Array([1, 1, 1, 1, 1]);
+        advanceSpring(xf, vf, tf, 0.05, 0, 2, 20);
+        let prevF = xf[0];
+        for (let i = 0; i < 50; i += 1) {
+            advanceSpring(xf, vf, tf, 0.016, 1, 2, 20);
+            expect(xf[0]).toBeGreaterThanOrEqual(prevF - 1e-6);
+            expect(xf[0]).toBeLessThanOrEqual(1 + 1e-6);
+            prevF = xf[0];
+        }
+        // 反向：x=2 → target=1，H=0 一步后 H=1 骤增
+        const xr = new Float32Array([2, 2, 2, 2, 2]);
+        const vr = new Float32Array(5);
+        const tr = new Float32Array([1, 1, 1, 1, 1]);
+        advanceSpring(xr, vr, tr, 0.05, 0, 2, 20);
+        let prevR = xr[0];
+        for (let i = 0; i < 50; i += 1) {
+            advanceSpring(xr, vr, tr, 0.016, 1, 2, 20);
+            expect(xr[0]).toBeLessThanOrEqual(prevR + 1e-6);
+            expect(xr[0]).toBeGreaterThanOrEqual(1 - 1e-6);
+            prevR = xr[0];
+        }
+    });
+
+    it('circularMeanConfidence 负权重 / NaN 防护', () => {
+        const [mNeg, rNeg] = circularMeanConfidence([0, Math.PI], [-1, -2]);
+        expect(mNeg).toBe(0);
+        expect(rNeg).toBe(0);
+        const [mMix, rMix] = circularMeanConfidence([0, Math.PI], [1, -5]);
+        expect(mMix).toBeCloseTo(0, 5);
+        expect(rMix).toBeCloseTo(1, 5);
+        expect(rMix).toBeGreaterThanOrEqual(0);
+        expect(rMix).toBeLessThanOrEqual(1);
+        const [mNan, rNan] = circularMeanConfidence([0, NaN], [1, 1]);
+        expect(mNan).toBeCloseTo(0, 5);
+        expect(rNan).toBeCloseTo(1, 5);
+        const [mNan2, rNan2] = circularMeanConfidence([0, NaN]);
+        expect(mNan2).toBeCloseTo(0, 5);
+        expect(rNan2).toBeCloseTo(1, 5);
     });
 });

@@ -40,12 +40,24 @@ export function advanceSpring(
     omegaMax: number,
 ): void {
     const dtc = clampSpringDt(dt);
-    const h = H < 0 ? 0 : H > 1 ? 1 : H;
-    const omega = omegaMin + (1 - h) * (omegaMax - omegaMin);
+    const h = !Number.isFinite(H) ? 1 : H < 0 ? 0 : H > 1 ? 1 : H;
+    // fail-closed：角频率非有限或非正时回退默认值，且保证上限 ≥ 下限
+    const safeOmegaMin = Number.isFinite(omegaMin) && omegaMin > 0 ? omegaMin : 2.0;
+    let safeOmegaMax = Number.isFinite(omegaMax) && omegaMax > 0 ? omegaMax : 20.0;
+    if (safeOmegaMax < safeOmegaMin) safeOmegaMax = safeOmegaMin;
+    const omega = safeOmegaMin + (1 - h) * (safeOmegaMax - safeOmegaMin);
     const a = Math.exp(-omega * dtc);
     for (let c = 0; c < CONTROL_CHANNELS; c += 1) {
         const e0 = x[c] - target[c];
-        const vc = v[c];
+        // 临界阻尼无超调不变锥：熵突增导致 omega 骤降时约束保留速度，严格单调趋近 target
+        let vc = v[c];
+        if (e0 < 0 && vc > -omega * e0) {
+            vc = -omega * e0;
+        } else if (e0 > 0 && vc < -omega * e0) {
+            vc = -omega * e0;
+        } else if (e0 === 0) {
+            vc = 0;
+        }
         x[c] = target[c] + a * (e0 + (vc + omega * e0) * dtc);
         v[c] = a * (vc - omega * (vc + omega * e0) * dtc);
     }

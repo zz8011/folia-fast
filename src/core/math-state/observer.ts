@@ -49,9 +49,17 @@ export interface MathStateEngine {
 const DEFAULT_TARGETS: readonly number[] = [1, 1, 0.5, 0.5, 60];
 
 export function createMathStateEngine(config: MathStateConfig = {}): MathStateEngine {
-    const tau = config.tau ?? 2.0;
-    const omegaMin = config.omegaMin ?? 2.0;
-    const omegaMax = config.omegaMax ?? 20.0;
+    // fail-closed：非有限或非正的配置项回退默认值，杜绝 NaN/Inf 渗入热路径
+    const tau = config.tau !== undefined && Number.isFinite(config.tau) && config.tau > 0
+        ? config.tau
+        : 2.0;
+    const omegaMin = config.omegaMin !== undefined && Number.isFinite(config.omegaMin) && config.omegaMin > 0
+        ? config.omegaMin
+        : 2.0;
+    let omegaMax = config.omegaMax !== undefined && Number.isFinite(config.omegaMax) && config.omegaMax > 0
+        ? config.omegaMax
+        : 20.0;
+    if (omegaMax < omegaMin) omegaMax = omegaMin;
 
     const slab = new Float32Array(STATE_LAYOUT.SIZE);
     const obs = slab.subarray(STATE_LAYOUT.OBS, STATE_LAYOUT.OBS + OBS_DIM);
@@ -71,16 +79,20 @@ export function createMathStateEngine(config: MathStateConfig = {}): MathStateEn
     }
     slab[STATE_LAYOUT.ENTROPY] = 1;
     slab[STATE_LAYOUT.DOMINANT_STATE] = 0;
+    slab[STATE_LAYOUT.SEQ] = 0;
+    slab[STATE_LAYOUT.LAST_MONO_MS] = 0;
 
     // 控制目标与初始状态
     for (let c = 0; c < CONTROL_CHANNELS; c += 1) {
-        const t = config.targets !== undefined && c < config.targets.length
+        const rawTarget = config.targets !== undefined && c < config.targets.length
             ? config.targets[c]
             : DEFAULT_TARGETS[c];
+        const t = Number.isFinite(rawTarget) ? rawTarget : DEFAULT_TARGETS[c];
         target[c] = t;
-        x[c] = config.initialX !== undefined && c < config.initialX.length
+        const rawInit = config.initialX !== undefined && c < config.initialX.length
             ? config.initialX[c]
             : t;
+        x[c] = Number.isFinite(rawInit) ? rawInit : t;
         v[c] = 0;
     }
 
@@ -128,31 +140,56 @@ export function createMathStateEngine(config: MathStateConfig = {}): MathStateEn
 
         // 熵门控临界阻尼弹簧
         advanceSpring(x, v, target, dt, H, omegaMin, omegaMax);
+        // 同步扁平槽位：序列围栏与单调时钟对外可见
+        slab[STATE_LAYOUT.SEQ] = lastSeq;
+        if (Number.isFinite(lastMonoMs)) {
+            slab[STATE_LAYOUT.LAST_MONO_MS] = lastMonoMs;
+        }
         slab[STATE_LAYOUT.TICKS] += 1;
         return slab;
     };
 
     const resetTrackContext = (seq: number, nowMonoMs: number): void => {
-        if (Number.isFinite(seq)) lastSeq = seq;
-        if (Number.isFinite(nowMonoMs)) lastMonoMs = nowMonoMs;
+        // Last-Write-Wins 序列围栏：迟到/非有限 seq 直接拒收
+        if (!Number.isFinite(seq) || seq < lastSeq) return;
+        lastSeq = seq;
+        // 单调时钟围栏：绝不因迟到/乱序重置而倒流
+        if (Number.isFinite(nowMonoMs) && (lastMonoMs !== lastMonoMs || nowMonoMs > lastMonoMs)) {
+            lastMonoMs = nowMonoMs;
+        }
         // 平滑衰减交互累积、保留长期习惯基线：后验向均匀回退一半，交互观测清零
         for (let s = 0; s < STATE_COUNT; s += 1) {
             posterior[s] = 0.5 * posterior[s] + 0.5 * uniform;
+            logPost[s] = Math.log(posterior[s] < 1e-12 ? 1e-12 : posterior[s]);
         }
         for (let k = 6; k < OBS_DIM; k += 1) {
             obs[k] = 0;
         }
+        // 同步重算主导隐状态，避免 posterior/logPost/DOMINANT_STATE 脱节
+        let dom = 0;
+        let best = posterior[0];
+        for (let s = 1; s < STATE_COUNT; s += 1) {
+            if (posterior[s] > best) {
+                best = posterior[s];
+                dom = s;
+            }
+        }
+        slab[STATE_LAYOUT.DOMINANT_STATE] = dom;
         slab[STATE_LAYOUT.ENTROPY] = 1;
+        slab[STATE_LAYOUT.SEQ] = lastSeq;
+        if (Number.isFinite(lastMonoMs)) {
+            slab[STATE_LAYOUT.LAST_MONO_MS] = lastMonoMs;
+        }
     };
 
     const setTarget = (channel: number, value: number): void => {
-        if (channel < 0 || channel >= CONTROL_CHANNELS) return;
+        if (!Number.isInteger(channel) || channel < 0 || channel >= CONTROL_CHANNELS || !Number.isFinite(value)) return;
         target[channel] = value;
     };
 
     const setTargets = (targets: ArrayLike<number>): void => {
         for (let c = 0; c < CONTROL_CHANNELS; c += 1) {
-            if (c < targets.length) target[c] = targets[c];
+            if (c < targets.length && Number.isFinite(targets[c])) target[c] = targets[c];
         }
     };
 
