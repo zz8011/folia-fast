@@ -749,6 +749,11 @@
       "count": 1
     }
   },
+  "electron/ai/aiIpc.cjs": {
+    "preserve-caught-error": {
+      "count": 2
+    }
+  },
   "electron/aiCredentialStore.cjs": {
     "@stylistic/indent": {
       "count": 186
@@ -879,7 +884,7 @@
   },
   "electron/main.cjs": {
     "@stylistic/indent": {
-      "count": 3088
+      "count": 2751
     },
     "dedicatus/restricted-apis": {
       "count": 4
@@ -889,9 +894,6 @@
     },
     "no-unused-vars": {
       "count": 7
-    },
-    "preserve-caught-error": {
-      "count": 2
     }
   },
   "electron/mainWindowClickThrough.cjs": {

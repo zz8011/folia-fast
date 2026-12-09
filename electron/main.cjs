@@ -19,6 +19,7 @@ const { COMMUNITY_MODS_SETTING_KEY, migrateCommunityModsSetting } = require('./m
 const { MOD_PROTOCOL_PRIVILEGED_SCHEME, legacyMediaPrivilegedSchemes } = require('./modSystem/modProtocol.cjs');
 const { BUILTIN_LEGACY_MEDIA_SCHEMES } = require('./modSystem/builtinSources.cjs');
 const { createWindowPlaybackHandoffStore } = require('./windowPlaybackHandoff.cjs');
+const { createWindowStateStore, WINDOW_STATE_SAVE_DEBOUNCE_MS } = require('./windowStateStore.cjs');
 const { applyTileMemoryBudget } = require('./tileMemoryBudget.cjs');
 const { BACKGROUND_THROTTLING_SETTING_KEY, createBackgroundThrottling } = require('./backgroundThrottling.cjs');
 const {
@@ -66,6 +67,7 @@ const { finalizeVideoExportFile } = require('./videoExportMp4.cjs');
 const { createExportFfmpegResolver } = require('./alphaExport/exportFfmpeg.cjs');
 const { registerAlphaExportIpc } = require('./alphaExport/alphaExportIpc.cjs');
 const { createLyricApi } = require('./lyricApi.cjs');
+const { createPlaybackBridgeHost } = require('./playbackBridgeIpc.cjs');
 const { createLocalCoverAssetStore, getLocalCoverAssetDirectory } = require('./localCoverAssets.cjs');
 const { UPDATE_CHANNEL_SETTING_KEY, createAppUpdater } = require('./appUpdater.cjs');
 const { createObsBrowserSource } = require('./obsBrowserSource.cjs');
@@ -77,13 +79,15 @@ const { createAcousticsHost } = require('./acoustics/host.cjs');
 const { steamAudioLibraryPath } = require('./acoustics/phonon.cjs');
 const { createSceneScreenHost } = require('./scenes/screenCapture.cjs');
 const { createDebugHost, runtimeLine } = require('./debug/debugHost.cjs');
+const { createRenderedFontReportHost } = require('./debug/renderedFonts.cjs');
 const { createPerfCheckHost } = require('./perfCheck.cjs');
 const { createCrashLog, installCrashHandlers, flushPageStorage } = require('./debug/crashLog.cjs');
 const { measureLeftovers, removeDownloadedLeftovers } = require('./analysis/modelPaths.cjs');
 const { resolveLinuxPasswordStore } = require('./linuxPasswordStore.cjs');
 const { resolveLinuxVulkanChoice, logLinuxVulkanChoice } = require('./linuxVulkan.cjs');
 const { isWindowAlwaysOnTopSupported } = require('./windowAlwaysOnTopSupport.cjs');
-const { createGlobalShortcutController, usesGlobalShortcutsPortal } = require('./globalShortcuts.cjs');
+const { usesGlobalShortcutsPortal } = require('./globalShortcuts.cjs');
+const { createGlobalShortcutHost } = require('./globalShortcutIpc.cjs');
 const { createTranscodeService } = require('./transcode/service.cjs');
 const { TRANSCODE_PROTOCOL_SCHEME } = require('./transcode/protocol.cjs');
 const { createMpvRuntime } = require('./hifi/mpvRuntime.cjs');
@@ -94,25 +98,8 @@ const { registerHifiIpc } = require('./hifi/hifiIpc.cjs');
 const { createPipewireProbe, collectOwnPids } = require('./hifi/pipewireProbe.cjs');
 const { createApprovedMpvPathStore, isReservedHifiSettingKey } = require('./hifi/approvedMpvPath.cjs');
 const { registerMprisIpc } = require('./hifi/mpris/mprisIpc.cjs');
-const { sanitizeDualTheme: sanitizeGeneratedDualTheme } = require('../shared/themeSanitizer.cjs');
-const { THEME_JSON_SCHEMA, THEME_JSON_SCHEMA_NAME, THEME_MAX_OUTPUT_TOKENS, buildThemeSourcePrompt, buildThemeSystemPrompt, getGeminiResponseSchema } = require('./themePrompt.cjs');
-const {
-  aiProviderLabel,
-  runAiConnectionTest,
-  runAiJsonCompletion,
-  runGeminiThemeCompletion,
-} = require('./aiTextClient.cjs');
-const { registerAiModelDiscovery } = require('./ai/modelDiscoveryIpc.cjs');
 const { createAiCredentialStore, isAiCredentialKey, isReservedAiCredentialKey } = require('./aiCredentialStore.cjs');
-const {
-  SEGMENTATION_GEMINI_SCHEMA,
-  SEGMENTATION_JSON_SCHEMA,
-  SEGMENTATION_MAX_OUTPUT_TOKENS,
-  SEGMENTATION_SCHEMA_NAME,
-  buildSegmentationSourcePrompt,
-  buildSegmentationSystemPrompt,
-  parseSegmentationResponse,
-} = require('../shared/lyricSegmentationPrompt.cjs');
+const { createAiHost } = require('./ai/aiIpc.cjs');
 
 // 主窗口、遥控窗口和模组系统都在下面才建好：这里每次用到时再取。
 const {
@@ -1268,6 +1255,20 @@ const backgroundThrottling = createBackgroundThrottling({
     return null;
   },
 });
+// 窗口状态的存取要先于壁纸模式建好：壁纸模式按值取用读回的那份边界。
+// X11 壁纸窗口的集合在下面才建，每次用到时再取。
+const {
+  getStoredWindowState,
+  ensureWindowBoundsVisible,
+  saveWindowState,
+  isMainWindowFullscreen,
+  setMainWindowFullscreen,
+} = createWindowStateStore({
+  store,
+  screen,
+  isX11WallpaperMode,
+  isX11WallpaperWindow: (win) => x11WallpaperWindows.has(win),
+});
 const macWallpaperMode = createMacWallpaperMode({
   app,
   screen,
@@ -1302,8 +1303,6 @@ const pendingWindowPlaybackHandoffRequests = new Map();
 // When the main window was last asked for its playback: a window that read a handoff after that and
 // never answered was asked before its page listened (see recreateMainWindowWithTransparencyMode).
 let lastWindowPlaybackHandoffRequestAt = Number.POSITIVE_INFINITY;
-let pendingWindowStateSave = null;
-let windowStateSaveTimer = null;
 let wallpaperModeRelaunchTimer = null;
 let wallpaperModeRelaunchGeneration = 0;
 const x11WallpaperWindows = new WeakSet();
@@ -1318,11 +1317,6 @@ const MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOTSPOT = {
   topInset: 4,
 };
 const MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOVER_INTERVAL_MS = 150;
-const DEFAULT_WINDOW_BOUNDS = {
-  width: 1200,
-  height: 800,
-};
-const WINDOW_STATE_SAVE_DEBOUNCE_MS = 300;
 const CACHE_DIRECTORY_SETTING_KEY = 'CACHE_DIRECTORY';
 // The 模型目录 earlier versions (up to 0.7.20) let the listener choose for automix's downloads. Never
 // written now; read once to offer deleting what is left there, then cleared (legacy-models-*).
@@ -1603,128 +1597,6 @@ function broadcastPlaybackSyncBridgeStatus() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('playback-sync-bridge-status-changed', buildPlaybackSyncBridgeStatus());
   }
-}
-
-function getStoredWindowState() {
-  const storedBounds = store.get('WINDOW_BOUNDS');
-  const storedMaximized = store.get('WINDOW_IS_MAXIMIZED');
-
-  return {
-    bounds:
-      storedBounds &&
-        typeof storedBounds.width === 'number' &&
-        typeof storedBounds.height === 'number'
-        ? storedBounds
-        : DEFAULT_WINDOW_BOUNDS,
-    isMaximized: Boolean(storedMaximized),
-  };
-}
-
-function ensureWindowBoundsVisible(bounds) {
-  if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number') {
-    return bounds;
-  }
-
-  const displays = screen.getAllDisplays();
-
-  if (!displays.length) {
-    return bounds;
-  }
-
-  const visibleDisplay = displays.find(({ workArea }) => {
-    const horizontalOverlap =
-      Math.min(bounds.x + bounds.width, workArea.x + workArea.width) - Math.max(bounds.x, workArea.x);
-    const verticalOverlap =
-      Math.min(bounds.y + bounds.height, workArea.y + workArea.height) - Math.max(bounds.y, workArea.y);
-
-    return horizontalOverlap > 0 && verticalOverlap > 0;
-  });
-
-  if (visibleDisplay) {
-    return bounds;
-  }
-
-  const primaryWorkArea = screen.getPrimaryDisplay().workArea;
-
-  return {
-    width: Math.min(bounds.width, primaryWorkArea.width),
-    height: Math.min(bounds.height, primaryWorkArea.height),
-    x: primaryWorkArea.x + Math.max(0, Math.floor((primaryWorkArea.width - Math.min(bounds.width, primaryWorkArea.width)) / 2)),
-    y: primaryWorkArea.y + Math.max(0, Math.floor((primaryWorkArea.height - Math.min(bounds.height, primaryWorkArea.height)) / 2)),
-  };
-}
-
-function persistWindowStateSnapshot(snapshot) {
-  if (!snapshot) {
-    return;
-  }
-
-  const nextState = {
-    WINDOW_IS_MAXIMIZED: snapshot.isMaximized,
-  };
-
-  if (!snapshot.isMaximized && snapshot.bounds) {
-    nextState.WINDOW_BOUNDS = snapshot.bounds;
-  }
-
-  store.set(nextState);
-}
-
-function clearWindowStateSaveTimer() {
-  if (windowStateSaveTimer) {
-    clearTimeout(windowStateSaveTimer);
-    windowStateSaveTimer = null;
-  }
-}
-
-function saveWindowState(win, options = {}) {
-  // A wallpaper window's geometry is dictated by the display; persisting it would clobber the
-  // bounds a normal window restores to after leaving wallpaper mode (same reason as the X11
-  // guards — the Windows wallpaper path just has no separate window set to check against).
-  if (!win || win.isDestroyed() || isX11WallpaperMode() || x11WallpaperWindows.has(win) || win.__wallpaperGeometry === true || win.__transparentFullscreen === true) {
-    return;
-  }
-
-  const isMaximized = win.isMaximized();
-  const snapshot = {
-    isMaximized,
-    bounds: isMaximized ? null : win.getBounds(),
-  };
-
-  if (options.deferred) {
-    pendingWindowStateSave = snapshot;
-    clearWindowStateSaveTimer();
-    windowStateSaveTimer = setTimeout(() => {
-      persistWindowStateSnapshot(pendingWindowStateSave);
-      pendingWindowStateSave = null;
-      windowStateSaveTimer = null;
-    }, WINDOW_STATE_SAVE_DEBOUNCE_MS);
-    return;
-  }
-
-  pendingWindowStateSave = null;
-  clearWindowStateSaveTimer();
-  persistWindowStateSnapshot(snapshot);
-}
-
-// Electron sizes Windows transparent windows to the display without updating isFullScreen().
-// Track that path per window so F11 can restore its original bounds on the next press.
-function isMainWindowFullscreen(win) {
-  return win.__transparentFullscreen === true || win.isFullScreen();
-}
-
-function setMainWindowFullscreen(win, fullscreen) {
-  if (process.platform === 'win32' && win.__wallpaperWindowTransparent === true) {
-    if (isMainWindowFullscreen(win) === fullscreen) {
-      return;
-    }
-    if (fullscreen) {
-      saveWindowState(win);
-      win.__transparentFullscreenRestoreBounds = win.getBounds();
-    }
-    win.__transparentFullscreen = fullscreen;
-  }
-  win.setFullScreen(fullscreen);
 }
 
 function sendThumbarAction(action) {
@@ -2186,14 +2058,6 @@ function acquireSingleInstanceLock() {
   });
 }
 
-async function ensureSystemProxySession() {
-  const ses = session.defaultSession;
-  await ses.setProxy({ mode: 'system' });
-  await ses.forceReloadProxyConfig();
-  await ses.closeAllConnections();
-  return ses;
-}
-
 // IPC 处理函数只给第一方窗口：别的来源直接拒（D605，登记在 dev/dedicatus/ipcChannels.mjs）。
 function firstParty(channel, handler) {
   return createSenderGuardedHandler({ channel, isTrusted: isFirstPartyWindowContents, handler });
@@ -2224,104 +2088,6 @@ function isSameAppPage(currentUrl, nextUrl) {
   } catch {
     return false;
   }
-}
-
-function normalizeDebugSelector(selector) {
-  if (typeof selector !== 'string') {
-    return '';
-  }
-
-  return selector.trim().slice(0, 512);
-}
-
-async function withMainWindowDebugger(task) {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    throw new Error('Main window is not available.');
-  }
-
-  const { debugger: webDebugger } = mainWindow.webContents;
-  const attachedHere = !webDebugger.isAttached();
-
-  if (attachedHere) {
-    webDebugger.attach('1.3');
-  }
-
-  try {
-    await webDebugger.sendCommand('DOM.enable');
-    await webDebugger.sendCommand('CSS.enable');
-    return await task(webDebugger);
-  } finally {
-    if (attachedHere && webDebugger.isAttached()) {
-      webDebugger.detach();
-    }
-  }
-}
-
-async function getRenderedFontReport(selector) {
-  const normalizedSelector = normalizeDebugSelector(selector);
-
-  if (!normalizedSelector) {
-    throw new Error('A non-empty CSS selector is required.');
-  }
-
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    throw new Error('Main window is not available.');
-  }
-
-  const elementSummary = await mainWindow.webContents.executeJavaScript(`
-    (() => {
-      const element = document.querySelector(${JSON.stringify(normalizedSelector)});
-      if (!element) {
-        return null;
-      }
-
-      const style = window.getComputedStyle(element);
-      return {
-        selector: ${JSON.stringify(normalizedSelector)},
-        tagName: element.tagName,
-        className: element.className || '',
-        textSample: (element.textContent || '').trim().slice(0, 160),
-        declaredFontFamily: style.fontFamily,
-        declaredFontSize: style.fontSize,
-        declaredFontWeight: style.fontWeight,
-      };
-    })()
-  `, true);
-
-  if (!elementSummary) {
-    throw new Error(`No element matched selector: ${normalizedSelector}`);
-  }
-
-  const platformFonts = await withMainWindowDebugger(async (webDebugger) => {
-    const { root } = await webDebugger.sendCommand('DOM.getDocument', { depth: -1 });
-    const { nodeId } = await webDebugger.sendCommand('DOM.querySelector', {
-      nodeId: root.nodeId,
-      selector: normalizedSelector,
-    });
-
-    if (!nodeId) {
-      throw new Error(`No element matched selector: ${normalizedSelector}`);
-    }
-
-    const result = await webDebugger.sendCommand('CSS.getPlatformFontsForNode', { nodeId });
-    return Array.isArray(result.fonts) ? result.fonts : [];
-  });
-
-  return {
-    ...elementSummary,
-    platformFonts,
-  };
-}
-
-async function fetchWithOptionalSystemProxy(url, options, useSystemProxy) {
-  if (!useSystemProxy) {
-    return fetch(url, options);
-  }
-
-  const ses = await ensureSystemProxySession();
-  const proxy = await ses.resolveProxy(typeof url === 'string' ? url : url.url);
-  console.log('[AI Proxy] resolved proxy for request:', proxy);
-  return ses.fetch(url, options);
 }
 
 // External links are restricted to http(s) before reaching shell.openExternal: any other scheme
@@ -3032,7 +2798,7 @@ function recreateMainWindowWithTransparencyMode(enabled, handoff = null) {
   mainWindow = null;
 
   // Wallpaper mode: windowtolayer only hands the layer surface to a window created while no
-  // other window holds it (see ensureWallpaperLayerHeldByMainWindow), so the old wallpaper
+  // other window holds it (see ensureWallpaperLayerHeldByMainWindow, in electron/remoteControlHost.cjs), so the old wallpaper
   // window must be gone before the replacement is built — otherwise the rebuilt main window
   // comes back as an ordinary window and the wallpaper disappears with the old one.
   if (isWallpaperWrapped()) {
@@ -4214,191 +3980,31 @@ ipcMain.handle('obs-browser-source-get-status', createSenderGuardedHandler({
 // (set-enabled / regenerate-token / publish-config) all gate on the sender; this one was the odd one
 // out, and gating it keeps the response surface uniform.
 
-ipcMain.handle('obs-browser-source-set-enabled', async (event, enabled) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to toggle OBS browser source.');
-  }
-
-  return obsBrowserSource.setEnabled(enabled);
+const playbackBridgeHost = createPlaybackBridgeHost({
+  ipcMain,
+  isTrustedMainWindowContents,
+  isFirstPartyWindowContents,
+  obsBrowserSource,
+  lyricApi,
+  discordPresence,
+  voiceInputPauseMonitor,
+  stageApi,
+  buildPlaybackSyncBridgeStatus,
 });
+playbackBridgeHost.registerIpc();
 
-ipcMain.handle('obs-browser-source-regenerate-token', (event) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to regenerate OBS browser source token.');
-  }
-
-  return obsBrowserSource.regenerateToken();
+const globalShortcutHost = createGlobalShortcutHost({
+  app,
+  globalShortcut,
+  ipcMain,
+  getMainWindow: () => mainWindow,
+  isTrustedMainWindowContents,
 });
-
-ipcMain.handle('obs-browser-source-publish-config', (event, config) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to publish OBS browser source config.');
-  }
-
-  return obsBrowserSource.publishConfig(config);
-});
-
-ipcMain.handle('obs-browser-source-publish-clock', (event, clock) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to publish OBS browser source clock.');
-  }
-
-  return obsBrowserSource.publishClock(clock);
-});
-
-ipcMain.handle('obs-browser-source-publish-audio', (event, audio) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to publish OBS browser source audio.');
-  }
-
-  return obsBrowserSource.publishAudio(audio);
-});
-
-ipcMain.handle('lyric-api-get-status', (event) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to read Lyrics API status.');
-  }
-  return lyricApi.buildStatus();
-});
-
-ipcMain.handle('lyric-api-set-enabled', (event, enabled) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to change Lyrics API state.');
-  }
-  return lyricApi.setEnabled(Boolean(enabled));
-});
-
-ipcMain.handle('lyric-api-publish', (event, lyrics, offset, clipStartMs) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    return false;
-  }
-  return lyricApi.publishLyricData(lyrics, offset, clipStartMs);
-});
-
-ipcMain.handle('discord-presence-get-status', (event) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to read Discord presence status.');
-  }
-
-  return discordPresence.getStatus();
-});
-
-ipcMain.handle('discord-presence-publish-snapshot', (event, snapshot) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to publish Discord presence state.');
-  }
-
-  return discordPresence.publishSnapshot(snapshot);
-});
-
-ipcMain.handle('playback-sync-bridge-get-status', (event) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to read playback sync bridge status.');
-  }
-
-  return buildPlaybackSyncBridgeStatus();
-});
-
-ipcMain.handle('voice-input-pause-get-status', (event) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to read voice input pause status.');
-  }
-
-  return voiceInputPauseMonitor.getStatus();
-});
-
-ipcMain.handle('stage-get-status', firstParty('stage-get-status', () => {
-  return stageApi.buildStageStatus();
-}));
-
-ipcMain.handle('stage-set-enabled', firstParty('stage-set-enabled', async (_event, enabled) => {
-  return stageApi.setStageEnabled(enabled);
-}));
-
-ipcMain.handle('stage-regenerate-token', firstParty('stage-regenerate-token', async () => {
-  return stageApi.regenerateStageToken();
-}));
-
-ipcMain.handle('stage-clear-state', firstParty('stage-clear-state', async () => {
-  return stageApi.clearStageState();
-}));
-
-ipcMain.handle('stage-complete-external-play', (event, result) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to complete a Stage external play request.');
-  }
-
-  return stageApi.completeStageExternalPlayRequest(result);
-});
-
-ipcMain.handle('stage-publish-player-snapshot', (event, snapshot, options) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to publish Stage player state.');
-  }
-
-  return stageApi.publishStagePlayerSnapshot(snapshot, options);
-});
-
-ipcMain.handle('stage-complete-player-control', (event, result) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to complete a Stage player control request.');
-  }
-
-  return stageApi.completeStagePlayerControlRequest(result);
-});
-
-ipcMain.handle('stage-complete-player-queue', (event, result) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to complete a Stage player queue request.');
-  }
-
-  return stageApi.completeStagePlayerQueueRequest(result);
-});
-
-ipcMain.handle('stage-complete-player-search', (event, result) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to complete a Stage player search request.');
-  }
-
-  return stageApi.completeStagePlayerSearchRequest(result);
-});
-
-// Created on first use: globalShortcut only works once the app is ready, and the renderer asks
-// only after its window has loaded.
-let globalShortcutController = null;
-const getGlobalShortcutController = () => {
-  if (!globalShortcutController) {
-    globalShortcutController = createGlobalShortcutController({
-      globalShortcut,
-      backend: usesGlobalShortcutsPortal({ ozonePlatform: app.commandLine.getSwitchValue('ozone-platform') }) ? 'portal' : 'native',
-      // TODO: macOS keeps the app running after its window closes, so the keys stay held and a
-      // press with no window does nothing. Reopening the window, or letting the keys go on `closed`,
-      // is undecided until it can be tried on a Mac.
-      onTrigger: (accelerator) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('global-shortcut-triggered', accelerator);
-        }
-      },
-    });
-  }
-  return globalShortcutController;
-};
-
-ipcMain.handle('global-shortcuts-backend', () => (
-  usesGlobalShortcutsPortal({ ozonePlatform: app.commandLine.getSwitchValue('ozone-platform') }) ? 'portal' : 'native'
-));
-
-ipcMain.handle('global-shortcuts-set', (event, accelerators) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to set global shortcuts.');
-  }
-
-  return getGlobalShortcutController().apply(accelerators);
-});
+globalShortcutHost.registerIpc();
 
 app.on('will-quit', () => {
   stageApi.dispose();
-  globalShortcutController?.dispose();
+  globalShortcutHost.dispose();
   hifiSession.killSync();
   hifiMpris?.dispose();
   hifiInstaller.cancel();
@@ -4497,13 +4103,12 @@ registerAlphaExportIpc({
   isMainWindowSender: (event) => isTrustedMainWindowContents(event.sender),
 });
 
-ipcMain.handle('debug-get-rendered-fonts', async (event, selector) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    throw new Error('Untrusted renderer attempted to read rendered font data.');
-  }
-
-  return getRenderedFontReport(selector);
+const renderedFontReportHost = createRenderedFontReportHost({
+  ipcMain,
+  getMainWindow: () => mainWindow,
+  isTrustedMainWindowContents,
 });
+renderedFontReportHost.registerIpc();
 
 ipcMain.handle('lyric-proxy-fetch', async (event, url, init) => {
   if (!isTrustedMainWindowContents(event.sender)) {
@@ -4517,151 +4122,12 @@ ipcMain.handle('lyric-proxy-fetch', async (event, url, init) => {
   return proxyLyricRequest(url, init);
 });
 
-// Integrate AI logic locally into Electron
-ipcMain.handle('generate-theme', firstParty('generate-theme', async (event, lyricsText, options = {}) => {
-  try {
-    const { isPureMusic = false, songTitle } = options;
-    const provider = store.get('AI_PROVIDER') || 'gemini';
-    const useSystemProxy = store.get('USE_SYSTEM_PROXY_FOR_AI') || false;
-    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
-    const snippet = lyricsText.slice(0, 2000);
-
-    let dualTheme = null;
-
-    if (provider === 'openai') {
-      const systemPrompt = buildThemeSystemPrompt(true);
-      const sourcePrompt = buildThemeSourcePrompt(snippet, isPureMusic, songTitle);
-      const content = await runAiJsonCompletion({
-        store: aiCredentials.settingsView,
-        task: 'theme',
-        systemPrompt,
-        sourcePrompt,
-        schema: THEME_JSON_SCHEMA,
-        schemaName: THEME_JSON_SCHEMA_NAME,
-        customFetch,
-        answerTokens: THEME_MAX_OUTPUT_TOKENS,
-      });
-
-      let jsonStr = content.trim();
-      if (jsonStr.startsWith('```')) {
-        jsonStr = jsonStr.replace(/^```(json)?\n/, '').replace(/\n```$/, '');
-      }
-      dualTheme = sanitizeGeneratedDualTheme(JSON.parse(jsonStr));
-
-      const providerLabel = await aiProviderLabel(aiCredentials.settingsView);
-      dualTheme.light.provider = providerLabel;
-      dualTheme.dark.provider = providerLabel;
-
-    } else {
-      const systemPrompt = buildThemeSystemPrompt(true);
-      const sourcePrompt = buildThemeSourcePrompt(snippet, isPureMusic, songTitle);
-      // The key is read through the credential store's view (decrypted in the main process only);
-      // runGeminiThemeCompletion throws when it is not configured.
-      dualTheme = sanitizeGeneratedDualTheme(await runGeminiThemeCompletion({
-        store: aiCredentials.settingsView,
-        systemPrompt,
-        sourcePrompt,
-        responseSchema: getGeminiResponseSchema(),
-        answerTokens: THEME_MAX_OUTPUT_TOKENS,
-        customFetch
-      }));
-
-      dualTheme.light.provider = 'Google Gemini (Local)';
-      dualTheme.dark.provider = 'Google Gemini (Local)';
-    }
-
-    dualTheme.light.fontStyle = 'sans';
-    dualTheme.light.animationIntensity = 'normal';
-    dualTheme.dark.fontStyle = 'sans';
-    dualTheme.dark.animationIntensity = 'normal';
-    return dualTheme;
-  } catch (e) {
-    console.error(e);
-    throw new Error(e instanceof Error ? e.message : String(e));
-  }
-}));
-
-registerAiModelDiscovery({ ipcMain, aiCredentials, store, isTrustedMainWindowContents, fetchWithOptionalSystemProxy });
-
-// "Test connection" button in AI settings: sends "hello" using the values currently in the form
-// (not the saved ones, nothing is persisted) over the same fetch/proxy path as real AI requests.
-// Never throws: a failed connection is returned as a displayable result, and the key is not echoed.
-ipcMain.handle('ai-test-connection', async (event, payload) => {
-  if (!isTrustedMainWindowContents(event.sender)) {
-    return { ok: false, durationMs: 0, errorKind: 'invalid', error: 'Untrusted caller.' };
-  }
-  try {
-    const useSystemProxy = payload && typeof payload === 'object' && typeof payload.useSystemProxy === 'boolean'
-      ? payload.useSystemProxy
-      : (store.get('USE_SYSTEM_PROXY_FOR_AI') || false);
-    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
-    // An empty key field means "use the saved key": the renderer never receives it to send back.
-    let testPayload = payload;
-    if (payload && typeof payload === 'object'
-      && (payload.apiKey === undefined || payload.apiKey === null || typeof payload.apiKey === 'string')) {
-      const resolved = aiCredentials.resolveTestApiKey(payload.provider, payload.apiKey, payload.apiUrl);
-      if (resolved.error) {
-        return { ok: false, durationMs: 0, errorKind: 'config', error: resolved.error };
-      }
-      testPayload = { ...payload, apiKey: resolved.apiKey };
-    }
-    return await runAiConnectionTest(testPayload, { customFetch });
-  } catch (e) {
-    console.error('[ai-test] failed:', e instanceof Error ? e.message : String(e));
-    return { ok: false, durationMs: 0, errorKind: 'network', error: 'Connection test failed unexpectedly.' };
-  }
+const aiHost = createAiHost({
+  ipcMain,
+  session,
+  store,
+  aiCredentials,
+  isTrustedMainWindowContents,
+  isFirstPartyWindowContents,
 });
-
-// Word-segments the current song's lyric lines with whichever model the user configured. Shares
-// its prompt with the web handlers and with the client's copy-to-a-model-site path through
-// shared/lyricSegmentationPrompt.cjs, so all four routes ask for exactly the same thing.
-ipcMain.handle('segment-lyrics', firstParty('segment-lyrics', async (event, lines) => {
-  // Held outside the try so the failure path can print what the model actually said. Without it a
-  // rejected response gives the user a stack trace and nothing to act on.
-  let rawResponse = null;
-  try {
-    const sourceLines = Array.isArray(lines) ? lines.map((line) => String(line == null ? '' : line)) : [];
-    if (sourceLines.length === 0) {
-      throw new Error('No lyric lines to segment');
-    }
-
-    const useSystemProxy = store.get('USE_SYSTEM_PROXY_FOR_AI') || false;
-    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
-    console.log(`[segment-lyrics] segmenting ${sourceLines.length} lines`
-      + ` via ${store.get('AI_PROVIDER') || 'gemini'}${useSystemProxy ? ' (system proxy)' : ''}`);
-
-    rawResponse = await runAiJsonCompletion({
-      store: aiCredentials.settingsView,
-      // Splitting text at word boundaries has nothing to reason about, and a reasoning model left
-      // to its own devices spends the whole budget thinking and returns nothing. The segmentation
-      // task is what tells each provider's adapter to switch reasoning off (on Gemini, the zero
-      // thinking budget of SEGMENTATION_GEMINI_GENERATION_CONFIG).
-      task: 'segmentation',
-      systemPrompt: buildSegmentationSystemPrompt(),
-      sourcePrompt: buildSegmentationSourcePrompt(sourceLines),
-      schema: SEGMENTATION_JSON_SCHEMA,
-      schemaName: SEGMENTATION_SCHEMA_NAME,
-      // Gemini takes its own dialect; see the generation config's comment for the measurements.
-      // Sending neither the schema nor the zero thinking budget is what made this take 40s.
-      geminiSchema: SEGMENTATION_GEMINI_SCHEMA,
-      customFetch,
-      answerTokens: SEGMENTATION_MAX_OUTPUT_TOKENS,
-    });
-
-    const { boundaries, rejections } = parseSegmentationResponse(rawResponse, sourceLines);
-    if (rejections.length > 0) {
-      // Not fatal: those lines keep the default split. Logged because a model that mangles many
-      // lines is worth noticing, and the renderer only sees a count.
-      console.warn(`[segment-lyrics] ${rejections.length}/${sourceLines.length} lines rejected;`
-        + ` first: ${rejections[0]}`);
-    }
-    return boundaries;
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    console.error('[segment-lyrics] failed:', message);
-    if (rawResponse) {
-      console.error('[segment-lyrics] raw model response:', String(rawResponse).slice(0, 4000));
-    }
-    throw new Error(message);
-  }
-}));
+aiHost.registerIpc();

@@ -321,6 +321,26 @@ describe('快照与队列', () => {
         expect(invoke('remote-control-get-snapshot', REMOTE)).toBeNull();
     });
 
+    // PR #20 留下的 P2-1：补丁自己也可能带队列（队列变了，又正好发了一次补丁）。遥控窗口在时，
+    // 转发给它的那份照样要把 queue 剥掉；完整的最后一份只在它自己来读时才给。
+    it('补丁快照带了 queue：遥控窗口在时，转发给它的那份不含 queue，完整的一份留给它自己来读', () => {
+        const { host, invoke, remoteWindow } = build({ existingWindow: true });
+        const send = remoteWindow.webContents.send;
+
+        invoke('remote-control-publish-snapshot', MAIN, { playing: true, queue: ['q1'] });
+        host.patchSnapshot({ playing: false, queue: ['q2'] });
+
+        expect(send).toHaveBeenCalledTimes(2);
+        const [channel, forwarded] = send.mock.calls[1] as [string, Record<string, unknown>];
+        expect(channel).toBe('remote-control-snapshot');
+        // 主窗口的两个开关随每份快照一起带过去；队列不在里面。
+        expect(forwarded).toEqual({ playing: false, mainWindowClickThroughEnabled: false, mainWindowAlwaysOnTop: false });
+        expect(Object.prototype.hasOwnProperty.call(forwarded, 'queue')).toBe(false);
+        // 遥控窗口自己来读时，拿到的是合并后的那一份，带着新的队列。
+        expect(invoke('remote-control-get-snapshot', REMOTE))
+            .toEqual({ playing: false, mainWindowClickThroughEnabled: false, mainWindowAlwaysOnTop: false, queue: ['q2'] });
+    });
+
     it('没有遥控窗口时发布快照不抛错', () => {
         const { host, invoke } = build();
         expect(invoke('remote-control-publish-snapshot', MAIN, { playing: true })).toBe(true);

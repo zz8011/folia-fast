@@ -526,6 +526,8 @@ describe('electron/mediaCacheStore.cjs', () => {
 
 describe('main.cjs 接线', () => {
     const mainCjs = fs.readFileSync(path.resolve(__dirname, '../../../electron/main.cjs'), 'utf8');
+    // 提示词现在由 AI 的 IPC 取用（Wave 4G：generate-theme 等随 electron/ai/aiIpc.cjs 搬走），main.cjs 只拿那边的宿主。
+    const aiIpcCjs = fs.readFileSync(path.resolve(__dirname, '../../../electron/ai/aiIpc.cjs'), 'utf8');
     const storeCjs = fs.readFileSync(path.resolve(__dirname, '../../../electron/mediaCacheStore.cjs'), 'utf8');
     let root: string;
 
@@ -543,11 +545,12 @@ describe('main.cjs 接线', () => {
     ).split(',').map((name) => name.trim()).filter(Boolean);
 
     it('main.cjs 取用的名字都是两个模块和 store 真有的', () => {
-        const promptNames = namesTaken(mainCjs, /const \{([^}]*)\} = require\('\.\/themePrompt\.cjs'\);/);
+        const promptNames = namesTaken(aiIpcCjs, /const \{([^}]*)\} = require\('\.\.\/themePrompt\.cjs'\);/);
         const storeNames = namesTaken(mainCjs, /const \{([^}]*)\} = createMediaCacheStore\(/);
         expect(promptNames).not.toHaveLength(0);
         expect(storeNames).not.toHaveLength(0);
         for (const name of promptNames) expect(themePrompt, name).toHaveProperty(name);
+        expect(namesTaken(mainCjs, /const \{([^}]*)\} = require\('\.\/ai\/aiIpc\.cjs'\);/)).toEqual(['createAiHost']);
         expect(namesTaken(mainCjs, /const \{([^}]*)\} = require\('\.\/mediaCacheStore\.cjs'\);/)).toEqual(['createMediaCacheStore']);
         const store = buildStore(root).store as unknown as Record<string, unknown>;
         for (const name of storeNames) expect(store, name).toHaveProperty(name);
@@ -570,10 +573,13 @@ describe('main.cjs 接线', () => {
     });
 
     it('提示词和媒体缓存从两个模块取用，main.cjs 里不再有内联的那份', () => {
-        expect(mainCjs).toContain("require('./themePrompt.cjs')");
+        expect(aiIpcCjs).toContain("require('../themePrompt.cjs')");
+        expect(mainCjs).not.toContain('themePrompt.cjs');
+        expect(mainCjs).toContain("require('./ai/aiIpc.cjs')");
         expect(mainCjs).toContain("require('./mediaCacheStore.cjs')");
         for (const name of ['getGeminiResponseSchema', 'buildThemeSystemPrompt', 'buildThemeSourcePrompt']) {
             expect(mainCjs, name).not.toMatch(new RegExp(`^function ${name}\\(`, 'm'));
+            expect(aiIpcCjs, name).not.toMatch(new RegExp(`^function ${name}\\(`, 'm'));
         }
         for (const name of ['writeAudioCacheEntry', 'pruneMediaCache', 'readAudioCacheEntry', 'writeCoverCacheEntry', 'readCoverCacheEntry']) {
             expect(mainCjs, name).not.toMatch(new RegExp(`^async function ${name}\\(`, 'm'));
