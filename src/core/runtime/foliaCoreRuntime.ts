@@ -37,6 +37,8 @@ export interface FoliaCoreRuntimeOptions {
     recorder?: FlightRecorder | null;
     /** 5 通道控制目标初值。 */
     targets?: ArrayLike<number>;
+    /** 6 态 → 5 通道控制目标矩阵（顺序对齐 STATE_NAMES / CONTROL_NAMES），可覆写。 */
+    stateTargets?: ArrayLike<ArrayLike<number>>;
 }
 
 export interface UserEventSignal {
@@ -62,7 +64,11 @@ export interface ControlSnapshot {
 export interface FoliaCoreRuntime {
     pushAudioFrame(pcm: Float32Array, sampleRate: number, nowMs: number): void;
     recordUserEvent(event: UserEventSignal, nowMs: number): void;
-    getControlSnapshot(): ControlSnapshot;
+    setControlTarget(channel: number, value: number): void;
+    setControlTargets(targets: ArrayLike<number>): void;
+    clearControlTargetOverride(): void;
+    setPlaybackPosition(positionMs: number): void;
+    getControlSnapshot(playbackPositionMs?: number): ControlSnapshot;
     dispose(): void;
 }
 
@@ -80,6 +86,42 @@ const EVENT_CHANNELS: Readonly<Record<keyof UserEventSignal, number>> = {
     idle: 11,
 };
 
+/**
+ * 6 态（顺序对齐 STATE_NAMES）→ 5 通道（顺序对齐 CONTROL_NAMES）的默认控制目标矩阵：
+ * DeepFocus / ImmersedFlow / HighEnergy / ActiveExploring / AmbientIdle / DegradedRecovery。
+ */
+const DEFAULT_STATE_CONTROL_TARGETS: ReadonlyArray<readonly number[]> = [
+    [0.8, 0.7, 0.4, 0.3, 60],
+    [0.9, 0.9, 0.6, 0.4, 60],
+    [1.0, 0.7, 0.9, 0.9, 60],
+    [0.85, 0.6, 0.5, 0.7, 60],
+    [0.4, 0.3, 0.2, 0.2, 30],
+    [0.5, 0.3, 0.3, 0.4, 45],
+];
+
+/** 校验并拷贝用户提供的 stateTargets：行数对齐状态、列数对齐通道、每项必须有限。 */
+const validateStateTargets = (raw: ArrayLike<ArrayLike<number>>): number[][] => {
+    if (raw.length !== STATE_NAMES.length) {
+        fail('stateTargets', `stateTargets must have ${STATE_NAMES.length} rows (one per state)`, raw.length);
+    }
+    const matrix: number[][] = [];
+    for (let s = 0; s < STATE_NAMES.length; s += 1) {
+        const row = raw[s];
+        if (row === undefined || row === null || row.length !== CONTROL_NAMES.length) {
+            fail(`stateTargets[${s}]`, `stateTargets[${s}] must have ${CONTROL_NAMES.length} finite values`, row);
+        }
+        const copy: number[] = [];
+        for (let c = 0; c < CONTROL_NAMES.length; c += 1) {
+            if (!Number.isFinite(row[c])) {
+                fail(`stateTargets[${s}][${c}]`, 'stateTargets values must be finite', row[c]);
+            }
+            copy.push(row[c]);
+        }
+        matrix.push(copy);
+    }
+    return matrix;
+};
+
 export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): FoliaCoreRuntime => {
     const fftSize = options.fftSize ?? 1024;
     if (typeof fftSize !== 'number' || !Number.isInteger(fftSize) || fftSize < 2 || (fftSize & (fftSize - 1)) !== 0) {
@@ -89,7 +131,18 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
     if (typeof sampleRate !== 'number' || !Number.isFinite(sampleRate) || sampleRate <= 0) {
         fail('sampleRate', 'sampleRate must be a finite positive number', sampleRate);
     }
-    const recorder: FlightRecorder = options.recorder ?? createFlightRecorder();
+    const stateTargets: ReadonlyArray<readonly number[]> = options.stateTargets !== undefined
+        ? validateStateTargets(options.stateTargets)
+        : DEFAULT_STATE_CONTROL_TARGETS;
+
+    const visualGainChannel = CONTROL_NAMES.indexOf('visualGain');
+    const lyricBreathChannel = CONTROL_NAMES.indexOf('lyricBreath');
+    if (visualGainChannel < 0 || lyricBreathChannel < 0) {
+        fail('CONTROL_NAMES', 'CONTROL_NAMES must contain visualGain and lyricBreath', CONTROL_NAMES);
+    }
+
+    const ownsRecorder = options.recorder === undefined || options.recorder === null;
+    let recorder: FlightRecorder | null = options.recorder ?? createFlightRecorder();
     const ring: Float32Ring = createFloat32Ring(fftSize);
     const analyzer: SpectralAnalyzer = createSpectralAnalyzer(fftSize, sampleRate);
     const observer: MathStateEngine = createMathStateEngine({ targets: options.targets });
@@ -106,9 +159,13 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
     obs[4] = 0.5;
     obs[5] = 1;
 
+    const weightedTargets = new Float32Array(CONTROL_NAMES.length);
+
     let lastRms = 0;
     let lastFlux = 0;
     let lastNowMs = 0;
+    let lastPlaybackPositionMs = 0;
+    let manualTargetOverride = false;
     let lastError: string | null = null;
     let disposed = false;
 
@@ -125,7 +182,7 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             lastError = 'unknown error';
         }
         try {
-            recorder.record({
+            recorder?.record({
                 module: 'runtime',
                 event: 'error',
                 err_code: cause instanceof FoliaContractError ? cause.code : 'INTERNAL_INVARIANT',
@@ -134,6 +191,20 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         } catch {
             // 记录器自身故障绝不能掩盖原始控制流。
         }
+    };
+
+    /** 未处于手动目标覆写时，用后验概率对 stateTargets 加权求和（复用预分配数组，0 堆分配）。 */
+    const applyPosteriorTargets = (): void => {
+        if (manualTargetOverride) return;
+        const posterior = observer.posterior;
+        for (let c = 0; c < CONTROL_NAMES.length; c += 1) {
+            let weighted = 0;
+            for (let s = 0; s < STATE_NAMES.length; s += 1) {
+                weighted += posterior[s] * stateTargets[s][c];
+            }
+            weightedTargets[c] = weighted;
+        }
+        observer.setTargets(weightedTargets);
     };
 
     const pushAudioFrame = (pcm: Float32Array, frameSampleRate: number, nowMs: number): void => {
@@ -162,8 +233,9 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         obs[1] = frame.spectralFlux;
         observer.step(obs, nowMs);
         lastNowMs = nowMs;
+        applyPosteriorTargets();
         try {
-            recorder.record({
+            recorder?.record({
                 module: 'runtime',
                 event: 'audio_frame',
                 state_after: { rms: frame.rms, spectralFlux: frame.spectralFlux, dominantState: observer.dominantState },
@@ -182,18 +254,26 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         if (!Number.isFinite(nowMs)) {
             fail('nowMs', 'nowMs must be a finite timestamp', nowMs);
         }
-        for (const channel of Object.keys(EVENT_CHANNELS) as (keyof UserEventSignal)[]) {
+        // 阶段 1：先全量校验所有提供的字段，任一非法立即 fail——此时 obs 零写入、不步进、不更新时间。
+        const channels = Object.keys(EVENT_CHANNELS) as (keyof UserEventSignal)[];
+        for (const channel of channels) {
             const value = event[channel];
             if (value === undefined) continue;
             if (!Number.isFinite(value)) {
                 fail(channel, `${channel} must be a finite signal`, value);
             }
+        }
+        // 阶段 2：全部字段通过后才统一写入 obs，并原子推进观测与后验加权目标。
+        for (const channel of channels) {
+            const value = event[channel];
+            if (value === undefined) continue;
             obs[EVENT_CHANNELS[channel]] = value;
         }
         observer.step(obs, nowMs);
         lastNowMs = nowMs;
+        applyPosteriorTargets();
         try {
-            recorder.record({
+            recorder?.record({
                 module: 'runtime',
                 event: 'user_event',
                 state_before: event,
@@ -204,15 +284,62 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
         }
     };
 
-    const getControlSnapshot = (): ControlSnapshot => {
+    const setControlTarget = (channel: number, value: number): void => {
         guard();
+        if (!Number.isInteger(channel) || channel < 0 || channel >= CONTROL_NAMES.length) {
+            fail('channel', `channel must be an integer in 0..${CONTROL_NAMES.length - 1}`, channel);
+        }
+        if (!Number.isFinite(value)) {
+            fail('value', 'value must be a finite control target', value);
+        }
+        manualTargetOverride = true;
+        observer.setTarget(channel, value);
+    };
+
+    const setControlTargets = (targets: ArrayLike<number>): void => {
+        guard();
+        if (targets.length !== CONTROL_NAMES.length) {
+            fail('targets', `targets must have ${CONTROL_NAMES.length} finite values`, targets.length);
+        }
+        for (let c = 0; c < CONTROL_NAMES.length; c += 1) {
+            if (!Number.isFinite(targets[c])) {
+                fail(`targets[${c}]`, 'targets values must be finite', targets[c]);
+            }
+        }
+        manualTargetOverride = true;
+        observer.setTargets(targets);
+    };
+
+    const clearControlTargetOverride = (): void => {
+        guard();
+        manualTargetOverride = false;
+        applyPosteriorTargets();
+    };
+
+    const setPlaybackPosition = (positionMs: number): void => {
+        guard();
+        if (!Number.isFinite(positionMs) || positionMs < 0) {
+            fail('positionMs', 'positionMs must be a finite non-negative timestamp', positionMs);
+        }
+        lastPlaybackPositionMs = positionMs;
+    };
+
+    const getControlSnapshot = (playbackPositionMs?: number): ControlSnapshot => {
+        guard();
+        let positionMs = lastPlaybackPositionMs;
+        if (playbackPositionMs !== undefined) {
+            if (!Number.isFinite(playbackPositionMs) || playbackPositionMs < 0) {
+                fail('playbackPositionMs', 'playbackPositionMs must be a finite non-negative timestamp', playbackPositionMs);
+            }
+            positionMs = playbackPositionMs;
+        }
         const state = observer.state;
         const dominantState = observer.dominantState;
         const controls = Array.from({ length: CONTROL_NAMES.length }, (_, channel) => state[STATE_LAYOUT.CTRL_X + channel]);
         let lyricLineIndex = -1;
         if (cursor !== null) {
             try {
-                lyricLineIndex = cursor.locate(lastNowMs);
+                lyricLineIndex = cursor.locate(positionMs);
             } catch (cause) {
                 recordError(cause);
             }
@@ -221,8 +348,8 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             try {
                 renderHost.setParam('rms', lastRms);
                 renderHost.setParam('spectralFlux', lastFlux);
-                renderHost.setParam('visualGain', controls[0]);
-                renderHost.setParam('lyricBreath', controls[2]);
+                renderHost.setParam('visualGain', controls[visualGainChannel]);
+                renderHost.setParam('lyricBreath', controls[lyricBreathChannel]);
             } catch (cause) {
                 recordError(cause);
             }
@@ -238,7 +365,7 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             lastError,
         });
         try {
-            recorder.record({ module: 'runtime', event: 'control_snapshot', state_after: snapshot });
+            recorder?.record({ module: 'runtime', event: 'control_snapshot', state_after: snapshot });
         } catch (cause) {
             recordError(cause);
         }
@@ -254,11 +381,22 @@ export const createFoliaCoreRuntime = (options: FoliaCoreRuntimeOptions = {}): F
             recordError(cause);
         }
         try {
-            recorder.record({ module: 'runtime', event: 'dispose', state_before: { dominantState: observer.dominantState } });
+            recorder?.record({ module: 'runtime', event: 'dispose', state_before: { dominantState: observer.dominantState } });
         } catch {
             // 销毁路径上的记录失败不应二次抛出。
         }
+        // 释放自建飞行记录器（及其环形缓冲）供 GC 回收；外部传入的 recorder 保持引用语义。
+        if (ownsRecorder) recorder = null;
     };
 
-    return { pushAudioFrame, recordUserEvent, getControlSnapshot, dispose };
+    return {
+        pushAudioFrame,
+        recordUserEvent,
+        setControlTarget,
+        setControlTargets,
+        clearControlTargetOverride,
+        setPlaybackPosition,
+        getControlSnapshot,
+        dispose,
+    };
 };

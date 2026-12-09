@@ -13,7 +13,7 @@ import type {
     LibraryDirectoryVisibilityMode,
 } from './directory.contract';
 import type { LibraryMutationResult } from '../collection/mutations/mutations.contract';
-import { matchesDirectorySearch } from './directorySearch';
+import { matchesDirectorySearch, type DirectorySearchIndex } from './directorySearch';
 import { filterDirectoryByVisibility } from './directoryVisibility';
 
 // src/library/core/directory/directoryBatch.ts
@@ -61,17 +61,26 @@ export const resolveDirectoryBatchScope = <TItem extends LibraryDirectoryItem>({
     visibilityMode,
     query,
     selectedIds,
+    searchIndex,
 }: {
     items: readonly TItem[];
     hiddenIds: ReadonlySet<string>;
     visibilityMode: LibraryDirectoryVisibilityMode;
     query: string;
     selectedIds: ReadonlySet<string>;
+    searchIndex?: DirectorySearchIndex<TItem>;
 }): LibraryDirectoryBatchScope<TItem> => {
     const visibleItems = filterDirectoryByVisibility(items, hiddenIds, visibilityMode);
-    const displayItems = query.trim()
-        ? visibleItems.filter(item => matchesDirectorySearch(item, query))
-        : visibleItems;
+    const trimmed = query.trim();
+    let displayItems: TItem[];
+    if (trimmed === '') {
+        displayItems = visibleItems;
+    } else if (searchIndex !== undefined) {
+        const matched = new Set<TItem>(searchIndex.search(query));
+        displayItems = visibleItems.filter(item => matched.has(item));
+    } else {
+        displayItems = visibleItems.filter(item => matchesDirectorySearch(item, query));
+    }
     return { visibleItems, displayItems, context: resolveDirectoryBatchContext(displayItems, selectedIds) };
 };
 
