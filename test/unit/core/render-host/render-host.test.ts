@@ -516,6 +516,42 @@ describe('FrameClock 单一 rAF 与单调围栏', () => {
         clock.dispose();
     });
 
+    const runLimiterSimulation = (hz: number): { frames: number; sumDt: number; droppedFrames: number } => {
+        const fake = createFakeRaf();
+        const clock = createFrameClock({ raf: fake.raf, caf: fake.caf, targetFps: 60 });
+        let frames = 0;
+        let sumDt = 0;
+        clock.start((dt) => { frames += 1; sumDt += dt; });
+        for (let i = 1; i <= hz; i += 1) fake.tick((i * 1000) / hz);
+        const droppedFrames = clock.getTelemetry().droppedFrames;
+        clock.dispose();
+        return { frames, sumDt, droppedFrames };
+    };
+
+    it('144Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(144);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
+    it('75Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(75);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
+    it('90Hz -> 60FPS：1 秒无时间漂移、无虚假丢帧', () => {
+        const result = runLimiterSimulation(90);
+        expect(result.frames).toBeGreaterThanOrEqual(58);
+        expect(result.sumDt).toBeGreaterThanOrEqual(0.95);
+        expect(result.sumDt).toBeLessThanOrEqual(1.05);
+        expect(result.droppedFrames).toBe(0);
+    });
+
     it('时钟回拨保持 lastNow 单调，恢复帧 dt 不翻倍', () => {
         const fake = createFakeRaf();
         const clock = createFrameClock({ raf: fake.raf, caf: fake.caf });
@@ -816,8 +852,10 @@ describe('后端适配器独立契约', () => {
         expect(pipelineDesc.fragment.entryPoint).toBe('fs_main');
         expect(pipelineDesc.fragment.module).toEqual({ desc: shaderDesc });
 
-        const layoutDesc = device.calls.createBindGroupLayout[0][0] as { entries: Array<{ binding: number }> };
+        const layoutDesc = device.calls.createBindGroupLayout[0][0] as { entries: Array<{ binding: number; visibility: number }> };
         expect(layoutDesc.entries[0].binding).toBe(0);
+        const visibility = layoutDesc.entries[0].visibility;
+        expect((visibility & 0x2) !== 0 && (visibility & ~0x7) === 0).toBe(true);
         const bindGroupDesc = device.calls.createBindGroup[0][0] as { layout: Any; entries: Array<{ binding: number }> };
         expect(bindGroupDesc.entries[0].binding).toBe(0);
 

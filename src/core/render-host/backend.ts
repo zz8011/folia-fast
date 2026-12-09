@@ -189,7 +189,7 @@ export function createWebGpuBackend(options: WebGpuBackendOptions = {}): RenderB
         if (!device || !effect) return;
         shaderModule = counters.track(device.createShaderModule?.({ code: effect.wgslSource }) ?? null);
         if (!shaderModule) fail('backend.webgpuShader', 'wgslSource', effect.id, '必须能创建 WGSL 着色器模块', '检查 device.createShaderModule 与 WGSL 源码');
-        bindGroupLayout = counters.track(device.createBindGroupLayout?.({ entries: [{ binding: 0, visibility: 0x10, buffer: { type: 'uniform' } }] }) ?? null);
+        bindGroupLayout = counters.track(device.createBindGroupLayout?.({ entries: [{ binding: 0, visibility: 0x2, buffer: { type: 'uniform' } }] }) ?? null);
         if (!bindGroupLayout) fail('backend.webgpuLayout', 'device', device, '必须能创建 uniform bind group layout', '检查 device.createBindGroupLayout');
         pipelineLayout = counters.track(device.createPipelineLayout?.({ bindGroupLayouts: [bindGroupLayout] }) ?? null);
         if (!pipelineLayout) fail('backend.webgpuLayout', 'device', device, '必须能创建管线布局', '检查 device.createPipelineLayout');

@@ -56,7 +56,7 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
     let disposed = false;
     let onFrame: ((dtSec: number, nowMs: number) => void) | null = null;
     let lastNow: number | null = null;
-    let pendingSec = 0;
+    let pendingSec = 0, elapsedSec = 0;
     let lastDtMs = 0;
     let generation = 0;
     const cancel = (): void => {
@@ -79,7 +79,7 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
         sampleCursor = (sampleCursor + 1) % windowSize;
         sampleCount = Math.min(sampleCount + 1, windowSize);
         frames += 1;
-        if (dtMs > (1000 / targetFps) * 1.5) droppedFrames += 1;
+        if (dtMs > (1000 / targetFps) * 2) droppedFrames += 1;
         onFrame?.(dtSec, nowMs);
     };
     const advance = (nowMs: number): number => {
@@ -97,13 +97,13 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
         handle = null;
         if (disposed || !running || !visible) return;
         const stamp = Number.isFinite(nowMs) ? nowMs : now();
-        pendingSec += advance(stamp);
+        const dt = advance(stamp);
+        pendingSec += dt;
+        elapsedSec += dt;
         const minFrameSec = 1 / targetFps;
-        if (pendingSec + 1e-9 < minFrameSec) {
-            schedule();
-            return;
-        }
-        const emitSec = Math.min(pendingSec, MAX_DT_SEC);
+        if (pendingSec + 1e-9 < minFrameSec) { schedule(); return; }
+        const emitSec = Math.min(elapsedSec, MAX_DT_SEC);
+        elapsedSec = 0;
         pendingSec = Math.max(0, Math.min(pendingSec - minFrameSec, minFrameSec));
         deliver(emitSec, stamp);
         schedule();
@@ -118,12 +118,12 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
             if (running) return;
             running = true;
             lastNow = null;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             schedule();
         },
         stop() {
             running = false;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             lastNow = null;
             generation += 1;
             cancel();
@@ -151,7 +151,7 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
                 return;
             }
             lastNow = null;
-            pendingSec = 0;
+            pendingSec = elapsedSec = 0;
             schedule();
         },
         stepFrame(nowMs) {
