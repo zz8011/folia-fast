@@ -435,6 +435,7 @@ class SentenceLayout implements LyricLayoutUnit {
     private static secondarySplit(sentences: SentenceLayout[], targetCount: number, timeSeed?: number): SentenceLayout[] {
         const Segmenter = Intl?.Segmenter;
         const segmenter = Segmenter ? new Segmenter(undefined, { granularity: 'word' }) : null;
+        let segmenterDegraded = false;
 
         while (sentences.length < targetCount) {
             const candidates = sentences.filter(s => s.text.length > 2);
@@ -444,43 +445,49 @@ class SentenceLayout implements LyricLayoutUnit {
                 const semanticCandidates: { sentence: SentenceLayout; index: number; splitPos: number; score: number }[] = [];
 
                 for (const s of candidates) {
+                    let segments: ReturnType<Intl.Segmenter['segment']>;
                     try {
-                        const segments = Array.from(
-                            segmenter.segment(s.text)
-                        );
+                        segments = segmenter.segment(s.text);
+                    } catch (error) {
+                        // 预期降级：分词器对单个句子失败时跳过该候选，交给下面的伪随机兜底；只记一次，避免刷屏。
+                        if (!segmenterDegraded) {
+                            segmenterDegraded = true;
+                            console.warn('[Lyrics] Intl.Segmenter degraded; skipping the semantic split for this line', error);
+                        }
+                        continue;
+                    }
 
-                        const wordPositions: { start: number; end: number }[] = [];
-                        let offset = 0;
-                        for (const seg of segments) {
-                            if (seg.isWordLike) {
-                                wordPositions.push({ start: offset, end: offset + seg.segment.length });
+                    const wordPositions: { start: number; end: number }[] = [];
+                    let offset = 0;
+                    for (const seg of segments) {
+                        if (seg.isWordLike) {
+                            wordPositions.push({ start: offset, end: offset + seg.segment.length });
+                        }
+                        offset += seg.segment.length;
+                    }
+
+                    if (wordPositions.length >= 2) {
+                        const midChar = s.text.length / 2;
+                        let bestGapIdx = 1;
+                        let bestDist = Infinity;
+                        for (let g = 1; g < wordPositions.length; g++) {
+                            const dist = Math.abs(wordPositions[g].start - midChar);
+                            if (dist < bestDist) {
+                                bestDist = dist;
+                                bestGapIdx = g;
                             }
-                            offset += seg.segment.length;
                         }
 
-                        if (wordPositions.length >= 2) {
-                            const midChar = s.text.length / 2;
-                            let bestGapIdx = 1;
-                            let bestDist = Infinity;
-                            for (let g = 1; g < wordPositions.length; g++) {
-                                const dist = Math.abs(wordPositions[g].start - midChar);
-                                if (dist < bestDist) {
-                                    bestDist = dist;
-                                    bestGapIdx = g;
-                                }
-                            }
+                        const splitPos = wordPositions[bestGapIdx].start;
+                        const balanceScore = 1 - Math.abs(splitPos - midChar) / midChar;
 
-                            const splitPos = wordPositions[bestGapIdx].start;
-                            const balanceScore = 1 - Math.abs(splitPos - midChar) / midChar;
-
-                            semanticCandidates.push({
-                                sentence: s,
-                                index: sentences.indexOf(s),
-                                splitPos,
-                                score: balanceScore * 10 + wordPositions.length,
-                            });
-                        }
-                    } catch { }
+                        semanticCandidates.push({
+                            sentence: s,
+                            index: sentences.indexOf(s),
+                            splitPos,
+                            score: balanceScore * 10 + wordPositions.length,
+                        });
+                    }
                 }
 
                 if (semanticCandidates.length > 0) {

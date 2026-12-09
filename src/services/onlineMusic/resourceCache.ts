@@ -3,11 +3,14 @@ import type { AudioQualityPreference } from '../../types/onlineMusic';
 import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import type { MigrationResult } from '../../utils/lyrics/renderHints';
 import { getCachedAudioBlob, hasCachedAudio, removeAudioBlob, saveAudioBlob } from '../audioCache';
+import { redactSensitiveText } from '../../core/kernel/errors';
 import { getCachedCoverUrl, hasCachedCover, saveCoverBlob } from '../coverCache';
 import { getFromCache, removeFromCache, saveToCache } from '../db';
 import { getLegacySongResourceCacheKeys, getSongResourceCacheKey, type SongResourceKind } from './resourceKeys';
 
 // src/services/onlineMusic/resourceCache.ts
+
+const LEGACY_COVER_FETCH_TIMEOUT_MS = 8_000;
 
 const identityMigration = <T>(value: T): MigrationResult<T> => ({ value, changed: false });
 
@@ -160,10 +163,18 @@ export const getCachedSongCoverUrl = async (song: SongResult): Promise<string | 
         const legacyUrl = await getCachedCoverUrl(legacyKey);
         if (!legacyUrl) continue;
         try {
-            const legacyBlob = await (await fetch(legacyUrl)).blob();
-            await saveCoverBlob(cacheKey, legacyBlob);
+            const response = await fetch(legacyUrl, { signal: AbortSignal.timeout(LEGACY_COVER_FETCH_TIMEOUT_MS) });
+            if (response.ok) {
+                const legacyBlob = await response.blob();
+                await saveCoverBlob(cacheKey, legacyBlob);
+            } else {
+                console.warn('[ResourceCache] Skipped writing back legacy cover: HTTP', response.status, 'from', redactSensitiveText(legacyUrl));
+            }
         } catch (error) {
-            console.warn('[ResourceCache] Failed to write back legacy cover cache', error);
+            console.warn('[ResourceCache] Failed to write back legacy cover cache', {
+                url: redactSensitiveText(legacyUrl),
+                reason: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+            }, error);
         }
         return legacyUrl;
     }

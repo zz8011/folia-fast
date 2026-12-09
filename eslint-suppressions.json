@@ -11051,9 +11051,6 @@
     "dedicatus/restricted-apis": {
       "count": 1
     },
-    "no-empty": {
-      "count": 1
-    },
     "no-useless-escape": {
       "count": 8
     }
