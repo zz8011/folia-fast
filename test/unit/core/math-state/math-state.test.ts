@@ -321,7 +321,6 @@ describe('5. 吞吐与零分配微基准', () => {
         const t1 = performance.now();
         const nsPerStep = ((t1 - t0) * 1e6) / 100_000;
         const stepsPerSec = 100_000 / ((t1 - t0) / 1000);
-        // eslint-disable-next-line no-console
         console.log(`[math-state] 微基准：${nsPerStep.toFixed(1)} ns/step，${Math.round(stepsPerSec).toLocaleString('en-US')} steps/sec`);
         expect(t1 - t0).toBeLessThan(30_000);
         expect(posteriorSum(engine.state)).toBeCloseTo(1, 5);
