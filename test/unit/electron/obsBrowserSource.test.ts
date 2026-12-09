@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -177,6 +177,79 @@ describe('obsBrowserSource', () => {
 
         const missing = await request(port, '/no-such-file.txt');
         expect(missing.status).toBe(404);
+
+        expect(source.hasClients()).toBe(false);
+    });
+
+    it('refuses a sibling directory that shares the distRoot prefix', async () => {
+        const port = await getFreePort();
+        const distRoot = makeDistRoot();
+        const parent = path.dirname(distRoot);
+        const evilRoot = path.join(parent, 'dist-evil');
+        mkdirSync(evilRoot, { recursive: true });
+        writeFileSync(path.join(evilRoot, 'secret.txt'), 'dist-evil secret', { encoding: 'utf8' });
+
+        const { source } = await startSource(port, distRoot);
+
+        const escaped = await request(port, '/%2e%2e%2fdist-evil%2fsecret.txt');
+        expect(escaped.status).toBe(403);
+        expect(escaped.body).toContain('Forbidden');
+        expect(escaped.body).not.toContain('dist-evil secret');
+
+        expect(source.hasClients()).toBe(false);
+    });
+
+    it('refuses a symlink inside distRoot that points outside it', async () => {
+        const port = await getFreePort();
+        const distRoot = makeDistRoot();
+        const parent = path.dirname(distRoot);
+        const outside = path.join(parent, 'outside.txt');
+        writeFileSync(outside, 'outside secret', { encoding: 'utf8' });
+        symlinkSync(outside, path.join(distRoot, 'link.txt'));
+
+        const { source } = await startSource(port, distRoot);
+
+        const linked = await request(port, '/link.txt');
+        expect(linked.status).toBe(403);
+        expect(linked.body).toContain('Forbidden');
+        expect(linked.body).not.toContain('outside secret');
+
+        expect(source.hasClients()).toBe(false);
+    });
+
+    it('serves files from a relative distRoot and still refuses escapes', async () => {
+        const port = await getFreePort();
+        const distRoot = makeDistRoot();
+        const parent = path.dirname(distRoot);
+        const evilRoot = path.join(parent, 'dist-evil');
+        mkdirSync(evilRoot, { recursive: true });
+        writeFileSync(path.join(evilRoot, 'secret.txt'), 'dist-evil secret', { encoding: 'utf8' });
+        const relativeDistRoot = path.relative(process.cwd(), distRoot);
+
+        await startSource(port, relativeDistRoot);
+
+        const index = await request(port, '/');
+        expect(index.status).toBe(200);
+        expect(index.body).toContain('<title>OBS</title>');
+
+        const escaped = await request(port, '/%2e%2e%2fdist-evil%2fsecret.txt');
+        expect(escaped.status).toBe(403);
+        expect(escaped.body).not.toContain('dist-evil secret');
+
+        const plainEscape = await request(port, '/%2e%2e%2fsecret.txt');
+        expect(plainEscape.status).toBe(403);
+    });
+
+    it('answers 400 for malformed percent-encoding instead of a 500', async () => {
+        const port = await getFreePort();
+        const distRoot = makeDistRoot();
+        const { source } = await startSource(port, distRoot);
+
+        const truncatedUtf8 = await request(port, '/%E0%A4%A');
+        expect(truncatedUtf8.status).toBe(400);
+
+        const invalidHex = await request(port, '/%ZZ');
+        expect(invalidHex.status).toBe(400);
 
         expect(source.hasClients()).toBe(false);
     });

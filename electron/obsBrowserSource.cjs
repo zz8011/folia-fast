@@ -44,6 +44,8 @@ function createObsBrowserSource({
     getDevServerOrigin,
     distRoot,
 }) {
+    const resolvedDistRoot = path.resolve(distRoot);
+    const distPrefix = resolvedDistRoot.endsWith(path.sep) ? resolvedDistRoot : `${resolvedDistRoot}${path.sep}`;
     let server = null;
     let latestConfig = null;
     let latestClock = null;
@@ -161,28 +163,63 @@ function createObsBrowserSource({
     }
 
     async function serveObsStaticFile(req, res, pathname) {
-        const normalizedPath = pathname === '/' || pathname === '/obs'
-            ? '/index.html'
-            : pathname;
-        const requestedPath = path.resolve(distRoot, `.${decodeURIComponent(normalizedPath)}`);
+        let decodedPathname;
+        if (pathname === '/' || pathname === '/obs') {
+            decodedPathname = '/index.html';
+        } else {
+            try {
+                decodedPathname = decodeURIComponent(pathname);
+            } catch {
+                sendObsText(res, 400, 'Bad Request');
+                return;
+            }
+        }
 
-        if (!requestedPath.startsWith(distRoot)) {
+        const requestedPath = path.resolve(resolvedDistRoot, `.${decodedPathname}`);
+
+        // 第一道词法边界：真实路径解析前先按词法挡下穿越与同前缀兄弟目录（如 dist-evil）。
+        if (requestedPath !== resolvedDistRoot && !requestedPath.startsWith(distPrefix)) {
+            sendObsText(res, 403, 'Forbidden');
+            return;
+        }
+
+        // 第二道真实路径边界：解析符号链接，杜绝站内链接指向站外文件的逃逸。
+        let realDistRoot;
+        let realRequestedPath;
+        try {
+            realDistRoot = await fs.promises.realpath(resolvedDistRoot);
+        } catch {
+            sendObsText(res, 403, 'Forbidden');
+            return;
+        }
+        try {
+            realRequestedPath = await fs.promises.realpath(requestedPath);
+        } catch (error) {
+            if (error && error.code === 'ENOENT') {
+                sendObsText(res, 404, 'Not found');
+            } else {
+                sendObsText(res, 403, 'Forbidden');
+            }
+            return;
+        }
+        const realDistPrefix = realDistRoot.endsWith(path.sep) ? realDistRoot : `${realDistRoot}${path.sep}`;
+        if (realRequestedPath !== realDistRoot && !realRequestedPath.startsWith(realDistPrefix)) {
             sendObsText(res, 403, 'Forbidden');
             return;
         }
 
         try {
-            const stat = await fs.promises.stat(requestedPath);
+            const stat = await fs.promises.stat(realRequestedPath);
             if (!stat.isFile()) {
                 sendObsText(res, 404, 'Not found');
                 return;
             }
 
             res.writeHead(200, {
-                'Content-Type': getStaticContentType(requestedPath),
-                'Cache-Control': requestedPath.endsWith('index.html') ? 'no-store' : 'public, max-age=31536000, immutable',
+                'Content-Type': getStaticContentType(realRequestedPath),
+                'Cache-Control': realRequestedPath.endsWith('index.html') ? 'no-store' : 'public, max-age=31536000, immutable',
             });
-            fs.createReadStream(requestedPath).pipe(res);
+            fs.createReadStream(realRequestedPath).pipe(res);
         } catch {
             sendObsText(res, 404, 'Not found');
         }
