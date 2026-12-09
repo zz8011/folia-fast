@@ -610,6 +610,7 @@ function createAppUpdater({
         }
     }
 
+    // 安装的前提：更新器在、这个运行时能自动更新、更新已经下载完。
     function isReadyToInstall() {
         return Boolean(ensureAutoUpdater()) && isAutoUpdaterSupported() && updateState.status === 'downloaded';
     }

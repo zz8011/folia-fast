@@ -28,7 +28,7 @@ function getStaticContentType(filePath) {
 
 /**
  * OBS 浏览器源：只监听 127.0.0.1 的本地 HTTP 服务。门禁按路径分开：
- * - `GET /obs/health` 是本机探针：不看开关、不校验口令，回 200 和当前状态。
+ * - `GET /obs/health` 是本机探针：不看开关、不校验口令，回 200 和当前状态（服务器仅在启用监听时可达）。
  * - 开关关着时，健康检查以外一律 503。
  * - `GET /obs`（页面）和 `GET /obs/events`（事件流）要带对口令，否则 401。
  * - 其余请求（含 `GET /` 和静态资源）不校验口令，只限定在 distRoot 之内：先按词法边界挡穿越
@@ -356,6 +356,7 @@ function createObsBrowserSource({
         stop: stopObsBrowserSourceServer,
         syncServerState: syncObsBrowserSourceServerState,
 
+        // 先落盘再按需起停监听。
         async setEnabled(enabled) {
             store.set(OBS_BROWSER_SOURCE_ENABLED_SETTING_KEY, Boolean(enabled));
             return syncObsBrowserSourceServerState();
@@ -369,6 +370,7 @@ function createObsBrowserSource({
             return buildObsBrowserSourceStatus();
         },
 
+        // null 配置只记住但不广播。
         publishConfig(config) {
             latestConfig = config || null;
             if (latestConfig) {

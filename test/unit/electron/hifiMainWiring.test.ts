@@ -36,7 +36,7 @@ const RENDER_GONE_NAMES = [
     'shouldReloadMainRenderer',
     'useWindowsWallpaper',
     'process',
-    'isMacWallpaperMode',
+    'macWallpaperMode',
     'hifiSession',
 ];
 
@@ -46,8 +46,7 @@ const CLOSED_NAMES = [
     'mainWindow',
     'process',
     'modSystem',
-    'isMacWallpaperActive',
-    'exitMacWallpaperMode',
+    'macWallpaperMode',
     'displaySleepBlocker',
     'hifiSession',
     'mainWindowClickThroughUnlockHover',
@@ -83,7 +82,7 @@ describe('main.cjs: mpv stops when the page driving it is gone for good', () => 
             shouldReloadMainRenderer: () => false,
             useWindowsWallpaper: false,
             process: { platform: 'linux' },
-            isMacWallpaperMode: () => false,
+            macWallpaperMode: { isModeEnabled: () => false },
             hifiSession,
             ...overrides,
         };
@@ -129,8 +128,7 @@ describe('main.cjs: mpv stops when the page driving it is gone for good', () => 
             mainWindow: win,
             process: { platform: 'darwin' },
             modSystem: null,
-            isMacWallpaperActive: false,
-            exitMacWallpaperMode: () => {},
+            macWallpaperMode: { isActive: () => false, exit: () => {} },
             displaySleepBlocker: { stop: () => {} },
             hifiSession,
             mainWindowClickThroughUnlockHover: false,
