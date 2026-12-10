@@ -70,15 +70,24 @@ describe('packaging cargo target dir', () => {
         }
     });
 
-    it('P1-2：经 symlink 直接执行 Windows 打包脚本仍进入 isMain（不静默跳过）', () => {
-        const tempRoot = mkdtempSync(path.join(tmpdir(), 'folia-cargo-symlink-'));
-        const linkPath = path.join(tempRoot, 'build-wallpaper-helper-link.mjs');
-        symlinkSync(path.join(ROOT, 'packaging', 'windows', 'build-wallpaper-helper.mjs'), linkPath);
-        try {
-            const stdout = execFileSync(process.execPath, [linkPath], { encoding: 'utf8' });
-            expect(stdout).toContain('[wallpaper-helper] non-Windows host, skipping build');
-        } finally {
-            rmSync(tempRoot, { recursive: true, force: true });
+    it('P1-2：经 symlink / 大小写差异路径直接执行仍进入 isMain（不静默跳过）', () => {
+        if (process.platform !== 'win32') {
+            const tempRoot = mkdtempSync(path.join(tmpdir(), 'folia-cargo-symlink-'));
+            const linkPath = path.join(tempRoot, 'build-wallpaper-helper-link.mjs');
+            symlinkSync(path.join(ROOT, 'packaging', 'windows', 'build-wallpaper-helper.mjs'), linkPath);
+            try {
+                const stdout = execFileSync(process.execPath, [linkPath], { encoding: 'utf8' });
+                expect(stdout).toContain('[wallpaper-helper] non-Windows host, skipping build');
+            } finally {
+                rmSync(tempRoot, { recursive: true, force: true });
+            }
+            return;
         }
+
+        // Windows 不走 symlink（无 Developer Mode 时 symlinkSync 会 EPERM），改用大小写差异路径
+        // 直接执行 Linux 脚本：win32 下 isMain 大小写规范化后仍进入口分支，且 non-Linux 必走 skip。
+        const casePath = path.join(ROOT, 'PACKAGING', 'linux', 'build-windowtolayer.mjs');
+        const stdout = execFileSync(process.execPath, [casePath], { encoding: 'utf8' });
+        expect(stdout).toContain('[windowtolayer] non-Linux host, skipping build');
     });
 });
