@@ -1,4 +1,5 @@
 import type { MotionValue } from 'framer-motion';
+import type { Application, Container, Graphics, Texture } from 'pixi.js';
 import type { AudioBands, LyricAntialias, LyricRenderScale, SonnetTuning, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
 import type { SonnetProgram } from './types';
@@ -15,10 +16,14 @@ import {
     hasSonnetCreditsMetadata,
     resolveSonnetCreditsFrame,
 } from './sonnetCredits';
-import { PixiSceneCache } from '../pixiSceneCache';
-import { loadPixi } from '../pixi/loadPixi';
-import { linkPixiPrograms } from '../pixi/pixiProgramLinks';
-import { makePixiContext } from '../pixi/pixiWebGLContext';
+import {
+    createPixiStageApp,
+    type PixiModule,
+    type PixiSceneMetadata,
+    type PixiSceneViewport,
+    PixiSceneRuntime,
+    type PixiStageOptions,
+} from '../pixi/pixiSceneRuntime';
 import { sonnetDebugState } from './sonnetDebug';
 import { createSonnetBeatFxReader } from './sonnetBeatFx';
 import { readSonnetModulation, type SonnetShotFrameContext, updateSonnetShot } from './sonnetShotFrame';
@@ -34,14 +39,8 @@ import {
 // src/components/visualizer/sonnet/createSonnetPixiRuntime.ts
 // Owns Pixi lifecycle and mutates bounded scene views directly from absolute playback time.
 // shot 逐帧姿态、场景转场选择、画框、片尾模糊与主题图标纹理在相邻模块；这里只管生命周期、
-// 段落场景缓存、换歌溶解和每帧调度。
-type PixiModule = typeof import('pixi.js');
-
-export interface SonnetSongMetadata {
-    title?: string | null;
-    artist?: string | null;
-    album?: string | null;
-}
+// 段落场景缓存、换歌溶解和每帧调度；建上下文、第一帧、尺寸跟随、暂停这些宿主控制流在
+// pixi/pixiSceneRuntime.ts 的公共骨架里。
 
 /**
  * Everything about the runtime that belongs to one track. Swapped in place rather than rebuilt -
@@ -67,20 +66,10 @@ export const SONNET_SONG_SWAP_MS = 560;
  */
 const SONNET_SWAP_STAGE_PROGRESS = 0.35;
 
-export interface SonnetRuntimeOptions {
-    host: HTMLDivElement;
-    /** Track identity of `program`; see SonnetSongContext.seed. */
-    songSeed?: string | number;
-    program: SonnetProgram;
-    theme: Theme;
+export interface SonnetRuntimeOptions extends PixiStageOptions {
+    /** Everything about the song on screen; swapped in place rather than rebuilt - see `swapSong`. */
+    song: SonnetSongContext;
     tuning: SonnetTuning;
-    /**
-     * 分辨率倍数（#929，全局挡位叠上样式覆盖）：乘在 `textureResolution` 上再做纹理池吸附。
-     * 就地改，见 setRenderScale。
-     */
-    renderScale: LyricRenderScale;
-    /** 画布开不开 MSAA（#929）：「自动」时就是原来的 `!postProcessEnabled`。只在建上下文时定，变了由外壳重建。 */
-    antialias: boolean;
     /**
      * 抗锯齿设置本身（全局挡位叠上样式覆盖；预览里是 'auto'）：场景上的滤镜按它决定要不要多重采样
      * （resolveSonnetSceneFilterAntialias）。和 antialias 一样只在创建时定，变了由外壳重建。
@@ -94,11 +83,9 @@ export interface SonnetRuntimeOptions {
     lyricsFontScale: number;
     staticMode: boolean;
     transparentBackground: boolean;
-    paused: boolean;
     songTitle?: string | null;
     songArtist?: string | null;
     songAlbum?: string | null;
-    signal?: AbortSignal;
     /** Mod-driven per-frame multipliers (e.g. `{ cameraScale: 1.4 }`). Defaults to 1 = no change. */
     modulation?: Record<string, number>;
 }
@@ -119,20 +106,20 @@ const onlyRenderChanged = (previous: SonnetTuning, next: SonnetTuning) => (
     (Object.keys(next) as Array<keyof SonnetTuning>).every(key => key === 'render' || previous[key] === next[key])
 );
 
-export class SonnetPixiRuntime {
-    private readonly sceneCache = new PixiSceneCache<SceneView>({
-        count: () => this.options.program.paragraphs.length,
-        build: index => {
-            const scene = this.buildScene(this.liveSong, this.iconTextures, index);
-            this.sceneContainer.addChild(scene.container);
-            return scene;
-        },
-        destroy: scene => this.destroyScene(scene),
-    });
-    private readonly iconTextures = new Map<string, import('pixi.js').Texture>();
+/** A paragraph scene as the cache and the handover hold it. */
+interface SonnetSceneEntry {
+    index: number;
+    holder: Container;
+    scene: SceneView;
+}
+
+/**
+ * 商籁的运行时。宿主控制流在骨架里；换歌不走骨架的两帧交接：那一个两帧就切过去，这里是一整段
+ * 遮盖溶解、按墙钟推进（见 swapSong），所以 swapSong 连同它的交接状态整个由商籁自己管。
+ */
+export class SonnetPixiRuntime extends PixiSceneRuntime<SonnetRuntimeOptions, SonnetSceneEntry> {
+    private readonly iconTextures = new Map<string, Texture>();
     private readonly iconUrls = new Set<string>();
-    private activeParagraphIndex = -1;
-    private destroyed = false;
     /** 智能动感模式 frame reader; yields null unless it is on and the track's beats are installed. */
     private readonly readBeatFx = createSonnetBeatFxReader();
     /**
@@ -140,138 +127,85 @@ export class SonnetPixiRuntime {
      * those derive their progress from absolute playback time so a seek stays stable, but that
      * clock belongs to the outgoing track and says nothing about when this swap started.
      */
-    private songSwap: {
+    private dissolve: {
         /** Cleared once committed; the rest of the dissolve is the uncover. */
         pending: SonnetSongContext | null;
         /** Already acquired for the incoming theme; adopted on commit, released if abandoned. */
         pendingIcons: SonnetIconTextures | null;
         /** The incoming scene, built under the cover before the commit needs it. */
-        staged: { scene: SceneView; index: number } | null;
+        staged: SonnetSceneEntry | null;
         startedAt: number;
         settle: () => void;
         /** Drops the abort listener, so a long skip session cannot pile them up on one signal. */
         detachAbort: () => void;
     } | null = null;
-    private swapCover: import('pixi.js').Graphics | null = null;
-    private resizeObserver: ResizeObserver | null = null;
-    private lastWidth = 0;
-    private lastHeight = 0;
+    private swapCover: Graphics | null = null;
 
-    private sceneContainer!: import('pixi.js').Container;
-    private creditsContainer!: import('pixi.js').Container;
-    private overlayContainer!: import('pixi.js').Container;
+    private sceneContainer!: Container;
+    private creditsContainer!: Container;
+    private overlayContainer!: Container;
     private outroBlur!: SonnetOutroBlur;
 
+    /** The poster is never cached here: invalidating it draws it again against the song now on screen. */
+    protected readonly credits = { invalidate: () => this.drawCredits() };
+
     private constructor(
-        private readonly pixi: PixiModule,
-        private readonly options: SonnetRuntimeOptions,
-        private readonly app: import('pixi.js').Application,
-    ) { }
+        pixi: PixiModule,
+        options: SonnetRuntimeOptions,
+        app: Application,
+    ) {
+        super(pixi, options, app, 'Sonnet');
+    }
 
     static async create(options: SonnetRuntimeOptions) {
-        const pixi = await loadPixi();
-        // The options the WebGL context is made with, ahead of Pixi (makePixiContext).
-        const contextOptions = {
-            backgroundAlpha: 0,
-            // With post-processing the scene is drawn into the filter's own multisampled target and
-            // the canvas only gets the filtered picture and the frame marks: its 4-sample buffers
-            // would cost about 190 MB of video memory for those. The marks' edges are then not
-            // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way, and
-            // the resolved value is part of the host's rebuild key, so a change applies.
-            antialias: options.antialias,
-            powerPreference: 'high-performance',
-        } as const;
-        const context = await makePixiContext(pixi, contextOptions, options.signal);
-        const app = new pixi.Application();
-        const width = Math.max(options.host.clientWidth, 320);
-        const height = Math.max(options.host.clientHeight, 240);
-        await app.init({
-            width,
-            height,
-            ...contextOptions,
-            ...context,
-            autoDensity: true,
-            resolution: resolveSonnetRenderResolution(width, height, options.tuning, options.renderScale),
-            autoStart: false,
-            sharedTicker: false,
-            preference: 'webgl',
-        });
+        // With post-processing the scene is drawn into the filter's own multisampled target and
+        // the canvas only gets the filtered picture and the frame marks: its 4-sample buffers
+        // would cost about 190 MB of video memory for those. The marks' edges are then not
+        // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way, and
+        // the resolved value is part of the host's rebuild key, so a change applies.
+        const { pixi, app } = await createPixiStageApp('Sonnet', options, (_devicePixelRatio, scale, viewport) => (
+            resolveSonnetRenderResolution(viewport.width, viewport.height, options.tuning, scale)
+        ));
         const runtime = new SonnetPixiRuntime(pixi, options, app);
         runtime.sceneContainer = new pixi.Container();
         runtime.creditsContainer = new pixi.Container();
         runtime.overlayContainer = new pixi.Container();
         runtime.outroBlur = new SonnetOutroBlur(pixi);
+        runtime.sceneLayer = runtime.sceneContainer;
         app.stage.addChild(runtime.sceneContainer, runtime.creditsContainer, runtime.overlayContainer);
-
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Sonnet runtime creation was cancelled', 'AbortError');
-        }
-        await runtime.preloadIcons();
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Sonnet runtime creation was cancelled', 'AbortError');
-        }
-        await runtime.install();
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Sonnet runtime creation was cancelled', 'AbortError');
-        }
-        return runtime;
+        return runtime.ready();
     }
 
-    /**
-     * The first frame, in steps the page runs between: the first scene is built in a task of its own,
-     * its shader programs are linked while the page goes on (linkPixiPrograms), and only then does the
-     * canvas go on the page, drawn. Returns early when the creation is cancelled meanwhile.
-     */
-    private async install() {
-        await new Promise((resolve) => { window.setTimeout(resolve); });
-        if (this.options.signal?.aborted) return;
-        this.resizeToHost();
-        this.renderFrame();
-        await linkPixiPrograms(this.pixi, this.app.renderer, this.app.stage, 'Sonnet', this.options.signal);
-        if (this.options.signal?.aborted) return;
-        this.options.host.appendChild(this.app.canvas);
-        this.app.canvas.style.cssText = 'width:100%;height:100%;display:block';
-        this.app.ticker.add(this.renderFrame);
-        this.resizeObserver = new ResizeObserver(() => {
-            if (this.destroyed || !this.resizeToHost()) return;
-            if (this.options.paused) this.renderOnce();
-        });
-        this.resizeObserver.observe(this.options.host);
-        this.app.renderer.render(this.app.stage);
-        if (!this.options.paused) this.app.start();
+    protected override resolveResolution(
+        _devicePixelRatio: number,
+        scale: LyricRenderScale,
+        viewport: PixiSceneViewport,
+    ): number {
+        return resolveSonnetRenderResolution(viewport.width, viewport.height, this.options.tuning, scale);
     }
 
-    private resizeToHost() {
-        if (this.destroyed) return false;
-        const width = Math.max(this.options.host.clientWidth, 320);
-        const height = Math.max(this.options.host.clientHeight, 240);
-        if (width === this.lastWidth && height === this.lastHeight) return false;
-        this.lastWidth = width;
-        this.lastHeight = height;
+    /** The theme's icons are decoded once and shared by every scene; the handover decodes the incoming theme's separately. */
+    protected override async loadAssets() {
+        const loaded = await this.loadIconTextures(this.options.song.theme);
+        loaded.textures.forEach((texture, key) => this.iconTextures.set(key, texture));
+        loaded.urls.forEach(url => this.iconUrls.add(url));
+    }
+
+    protected override onResized() {
         // The texture-pool snap depends on the viewport, so a resize can move the pooled filter
         // targets across a bucket boundary even though the setting never changed. The scenes'
         // filters are sized from the canvas resolution when a scene is built, and every scene is
         // rebuilt below.
-        this.app.renderer.resize(
-            width,
-            height,
-            resolveSonnetRenderResolution(width, height, this.options.tuning, this.options.renderScale),
-        );
-        // Staged against the old viewport, so its layout no longer fits.
-        if (this.songSwap?.staged) {
-            this.destroyScene(this.songSwap.staged.scene);
-            this.songSwap.staged = null;
-        }
+        this.dropStagedScene();
         this.clearScenes();
-        this.drawCredits(width, height);
-        this.drawOverlay(width, height);
-        return true;
+        this.drawCredits();
+        this.drawOverlay();
     }
 
-    private drawCredits(width: number, height: number) {
+    /** 旧布局留着就是错的：场景在上面已经清掉，不需要再等一拍重建。 */
+    protected override afterResized() { }
+
+    private drawCredits() {
         destroySonnetContainerChildren(this.creditsContainer);
         if (this.options.tuning.showOnlyText) return;
         const metadata = {
@@ -282,18 +216,18 @@ export class SonnetPixiRuntime {
         if (!hasSonnetCreditsMetadata(metadata)) return;
         this.creditsContainer.addChild(buildSonnetCreditsPoster(
             this.pixi,
-            this.options.theme,
+            this.options.song.theme,
             metadata,
-            width,
-            height,
+            this.width,
+            this.height,
             this.options.lyricsFontScale,
         ));
-        this.creditsContainer.pivot.set(width / 2, height / 2);
-        this.creditsContainer.position.set(width / 2, height / 2);
+        this.creditsContainer.pivot.set(this.width / 2, this.height / 2);
+        this.creditsContainer.position.set(this.width / 2, this.height / 2);
         this.creditsContainer.visible = false;
     }
 
-    setSongMetadata(metadata: SonnetSongMetadata) {
+    setSongMetadata(metadata: PixiSceneMetadata) {
         if (this.destroyed) return;
         const changed = this.options.songTitle !== metadata.title
             || this.options.songArtist !== metadata.artist
@@ -303,14 +237,14 @@ export class SonnetPixiRuntime {
         this.options.songTitle = metadata.title;
         this.options.songArtist = metadata.artist;
         this.options.songAlbum = metadata.album;
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawCredits(this.lastWidth, this.lastHeight);
+        if (this.width > 0 && this.height > 0) {
+            this.drawCredits();
             if (this.options.paused) this.renderOnce();
         }
     }
 
-    private drawOverlay(width: number, height: number) {
-        drawSonnetFrameOverlay(this.pixi, this.overlayContainer, width, height, this.options.tuning, this.options.theme);
+    protected override drawOverlay() {
+        drawSonnetFrameOverlay(this.pixi, this.overlayContainer, this.width, this.height, this.options.tuning, this.options.song.theme);
     }
 
     private async loadIconTextures(theme: Theme): Promise<SonnetIconTextures> {
@@ -321,23 +255,18 @@ export class SonnetPixiRuntime {
         releaseSonnetIconUrls(this.pixi, urls);
     }
 
-    private async preloadIcons() {
-        const loaded = await this.loadIconTextures(this.options.theme);
-        loaded.textures.forEach((texture, key) => this.iconTextures.set(key, texture));
-        loaded.urls.forEach(url => this.iconUrls.add(url));
+    /** 逐个场景销毁之外，片尾模糊挂着的滤镜也在这里摘掉。 */
+    protected override clearScenes() {
+        this.outroBlur.clear();
+        super.clearScenes();
     }
 
-    private clearScenes() {
-        this.outroBlur.clear();
-        this.sceneCache.clear();
-        this.activeParagraphIndex = -1;
-    }
     private destroyScene(scene: SceneView) {
         if (this.outroBlur.isOn(scene)) this.outroBlur.clear();
         this.sceneContainer.removeChild(scene.container);
         unloadSonnetDisplayTree(scene.container);
         scene.container.filters = null;
-        scene.shots.forEach(shot => {
+        scene.shots.forEach((shot) => {
             shot.haloLayer.filters = null;
         });
         scene.postProcessFilters.forEach(filter => filter.destroy());
@@ -352,7 +281,7 @@ export class SonnetPixiRuntime {
      */
     private buildScene(
         song: SonnetSongContext,
-        iconTextures: Map<string, import('pixi.js').Texture>,
+        iconTextures: Map<string, Texture>,
         index: number,
     ) {
         return buildSonnetScene(this.pixi, {
@@ -369,39 +298,44 @@ export class SonnetPixiRuntime {
         }, iconTextures, song.program.paragraphs[index]);
     }
 
-    /** The live song as a context, for building scenes against what is currently on screen. */
-    private get liveSong(): SonnetSongContext {
-        return {
-            seed: this.options.songSeed,
-            program: this.options.program,
-            theme: this.options.theme,
-        };
+    protected override buildEntry(song: SonnetSongContext, index: number): SonnetSceneEntry {
+        const scene = this.buildScene(song, this.iconTextures, index);
+        return { index, holder: scene.container, scene };
     }
 
-    private renderFrame = () => {
+    protected override destroyEntry(entry: SonnetSceneEntry) {
+        this.destroyScene(entry.scene);
+    }
+
+    protected override findParagraphIndex(song: SonnetSongContext, time: number) {
+        return findSonnetParagraphIndexAtTime(song.program, time);
+    }
+
+    protected renderFrame = () => {
         if (this.destroyed) return;
         // Advanced before the paragraph lookup so a commit lands on this frame's scene selection
         // instead of leaving one frame of the outgoing program on the incoming one.
         this.advanceSongSwap();
-        if (this.options.program.paragraphs.length === 0) {
+        const program = this.options.song.program;
+        if (program.paragraphs.length === 0) {
             sonnetDebugState.activeShot = null;
             sonnetDebugState.paragraphIndex = -1;
             return;
         }
         const time = this.options.currentTime.get();
-        const paragraphIndex = findSonnetParagraphIndexAtTime(this.options.program, time);
-        if (paragraphIndex !== this.activeParagraphIndex) {
-            this.activeParagraphIndex = paragraphIndex;
+        const paragraphIndex = findSonnetParagraphIndexAtTime(program, time);
+        if (paragraphIndex !== this.activeIndex) {
+            this.activeIndex = paragraphIndex;
             this.sceneCache.ensure(paragraphIndex);
             this.sceneCache.prune(paragraphIndex);
-        } else if (!this.songSwap) {
+        } else if (!this.dissolve) {
             // Neighbours are pre-rolls for a boundary that is still ahead, so at most one is built
             // per frame rather than piling three onto the frame that just changed paragraph.
             // A scene build runs the layout over every grapheme and creates a pixi.Text per glyph;
             // three at once is a dropped frame.
             const next = paragraphIndex + 1;
             const previous = paragraphIndex - 1;
-            if (next < this.options.program.paragraphs.length && !this.sceneCache.has(next)) {
+            if (next < program.paragraphs.length && !this.sceneCache.has(next)) {
                 this.sceneCache.ensure(next);
             } else if (previous >= 0 && !this.sceneCache.has(previous)) {
                 this.sceneCache.ensure(previous);
@@ -409,9 +343,9 @@ export class SonnetPixiRuntime {
         }
         // The size the renderer was last fitted to. Reading the host here instead would force a
         // synchronous layout every frame, and the ResizeObserver refits both together anyway.
-        const width = this.lastWidth;
-        const height = this.lastHeight;
-        const finalParagraph = this.options.program.paragraphs.at(-1);
+        const width = this.width;
+        const height = this.height;
+        const finalParagraph = program.paragraphs.at(-1);
         const creditsFrame = resolveSonnetCreditsFrame(
             time,
             finalParagraph?.endTime ?? Number.POSITIVE_INFINITY,
@@ -422,14 +356,15 @@ export class SonnetPixiRuntime {
         const shotFrameContext: SonnetShotFrameContext = {
             tuning: this.options.tuning,
             smartBeatEnabled: this.options.smartBeatEnabled,
-            theme: this.options.theme,
+            theme: this.options.song.theme,
             audioBands: this.options.audioBands,
             audioPower: this.options.audioPower,
             mod: this.mod,
             beatFx,
         };
 
-        this.sceneCache.forEach((scene, index) => {
+        this.sceneCache.forEach((entry, index) => {
+            const scene = entry.scene;
             const isActive = index === paragraphIndex;
 
             // Strict visibility: only the active scene is ever drawn. Zero overlap between scenes.
@@ -444,7 +379,7 @@ export class SonnetPixiRuntime {
             const transitionsEnabled = this.options.tuning.enableTransitions && !this.options.staticMode;
             const visibleShotIndex = findSonnetActiveShotIndex(scene, time);
             const transitionFrame = resolveSonnetSceneTransitionFrame(
-                this.options.program,
+                program,
                 scene,
                 index,
                 visibleShotIndex,
@@ -466,7 +401,7 @@ export class SonnetPixiRuntime {
             sonnetDebugState.activeShot = scene.shots[visibleShotIndex]?.debugInfo ?? null;
             sonnetDebugState.paragraphIndex = index;
 
-            const isFinalScene = index === this.options.program.paragraphs.length - 1;
+            const isFinalScene = index === program.paragraphs.length - 1;
             const lyricAlpha = isFinalScene && hasCredits ? creditsFrame.lyricAlpha : 1;
             const transitionMotionScale = this.mod('transitionMotionScale');
             const transitionBlurScale = this.mod('transitionBlurScale');
@@ -512,13 +447,6 @@ export class SonnetPixiRuntime {
         this.creditsContainer.scale.set(creditsFrame.posterScale);
     };
 
-    renderOnce() {
-        if (this.destroyed || !this.app.canvas.isConnected) return;
-        this.renderFrame();
-        if (this.destroyed) return;
-        this.app.renderer.render(this.app.stage);
-    }
-
     /**
      * Hands the renderer a new track without rebuilding it. A rebuild re-initialises WebGL and the
      * icon texture pool with the canvas out of the DOM, so the frame goes empty for the whole
@@ -527,15 +455,15 @@ export class SonnetPixiRuntime {
      *
      * Resolves when the cover has faded back out.
      */
-    async swapSong(next: SonnetSongContext, signal?: AbortSignal): Promise<void> {
+    override async swapSong(next: SonnetSongContext, signal?: AbortSignal): Promise<void> {
         if (this.destroyed) return;
         // Nothing is on screen to protect: no scene has been sized yet, or the outgoing program
         // had no paragraphs at all. Covering an empty frame would only add a flash. And a swap
         // that is not a track change gets no dissolve at all - see SonnetSongContext.seed.
-        const isCoverWorthwhile = next.seed !== this.options.songSeed
-            && !this.songSwap
-            && this.lastWidth > 0
-            && this.options.program.paragraphs.length > 0
+        const isCoverWorthwhile = next.seed !== this.options.song.seed
+            && !this.dissolve
+            && this.width > 0
+            && this.options.song.program.paragraphs.length > 0
             && !signal?.aborted;
 
         // Warmed before the cover starts, so the dissolve is never waiting on a decode.
@@ -549,9 +477,9 @@ export class SonnetPixiRuntime {
             return;
         }
 
-        await new Promise<void>(resolve => {
+        await new Promise<void>((resolve) => {
             const onAbort = () => this.settleSongSwap();
-            this.songSwap = {
+            this.dissolve = {
                 pending: next,
                 pendingIcons,
                 staged: null,
@@ -570,11 +498,9 @@ export class SonnetPixiRuntime {
     private commitSongContext(
         next: SonnetSongContext,
         icons: SonnetIconTextures,
-        staged?: { scene: SceneView; index: number } | null,
+        staged?: SonnetSceneEntry | null,
     ) {
-        this.options.songSeed = next.seed;
-        this.options.program = next.program;
-        this.options.theme = next.theme;
+        this.options.song = next;
         // Acquire-then-release: a url both themes want keeps a live refcount throughout.
         this.releaseIconUrls(this.iconUrls);
         this.iconTextures.clear();
@@ -585,21 +511,21 @@ export class SonnetPixiRuntime {
         this.clearScenes();
         if (staged) {
             staged.scene.container.visible = true;
-            this.sceneCache.adopt(staged.index, staged.scene);
+            this.sceneCache.adopt(staged.index, staged);
             // Adopted as the active paragraph so the frame that commits builds nothing at all.
-            this.activeParagraphIndex = staged.index;
+            this.activeIndex = staged.index;
         }
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawCredits(this.lastWidth, this.lastHeight);
-            this.drawOverlay(this.lastWidth, this.lastHeight);
+        if (this.width > 0 && this.height > 0) {
+            this.credits.invalidate();
+            this.drawOverlay();
         }
     }
 
     /** Finishes an in-flight handover immediately, committing whatever it was still holding. */
     private settleSongSwap() {
-        const swap = this.songSwap;
+        const swap = this.dissolve;
         if (!swap) return;
-        this.songSwap = null;
+        this.dissolve = null;
         swap.detachAbort();
         if (this.destroyed) {
             if (swap.pendingIcons) this.releaseIconUrls(swap.pendingIcons.urls);
@@ -624,28 +550,33 @@ export class SonnetPixiRuntime {
         this.swapCover = null;
     }
 
+    /** Staged against the old viewport or the old options, so it can no longer be adopted. */
+    private dropStagedScene() {
+        const swap = this.dissolve;
+        if (!swap?.staged) return;
+        this.destroyScene(swap.staged.scene);
+        swap.staged = null;
+    }
+
     /**
      * Advances the wall-clock dissolve by one frame. The cover is a plain full-bleed rect added
      * above every container - not a filter - so it cannot interact with the per-scene blur and
      * glitch filters, and the frame is never transparent at any point of the swap.
      */
     private advanceSongSwap() {
-        const swap = this.songSwap;
+        const swap = this.dissolve;
         if (!swap) return;
         const progress = (performance.now() - swap.startedAt) / SONNET_SONG_SWAP_MS;
         if (swap.pending && swap.pendingIcons && !swap.staged && progress >= SONNET_SWAP_STAGE_PROGRESS) {
             // Built here, not at the commit: this is one scene's worth of layout and glyph
             // rasterisation, and the frame it costs is spent with the cover most of the way in
             // rather than on the frame the listener is looking at the new song on.
-            const index = findSonnetParagraphIndexAtTime(
-                swap.pending.program,
-                this.options.currentTime.get(),
-            );
+            const index = this.findParagraphIndex(swap.pending, this.options.currentTime.get());
             if (index >= 0 && index < swap.pending.program.paragraphs.length) {
                 const scene = this.buildScene(swap.pending, swap.pendingIcons.textures, index);
                 scene.container.visible = false;
                 this.sceneContainer.addChild(scene.container);
-                swap.staged = { scene, index };
+                swap.staged = { index, holder: scene.container, scene };
             }
         }
         if (swap.pending && swap.pendingIcons && progress >= 0.5) {
@@ -669,8 +600,8 @@ export class SonnetPixiRuntime {
         cover.alpha = 1 - Math.abs(progress * 2 - 1);
         cover.clear();
         cover
-            .rect(0, 0, this.lastWidth, this.lastHeight)
-            .fill({ color: this.pixi.Color.shared.setValue(this.options.theme.backgroundColor).toNumber() });
+            .rect(0, 0, this.width, this.height)
+            .fill({ color: this.pixi.Color.shared.setValue(this.options.song.theme.backgroundColor).toNumber() });
     }
 
     /** Reads a mod modulation key, falling back to 1 so the frame is unchanged when absent. */
@@ -697,13 +628,13 @@ export class SonnetPixiRuntime {
      * 换分辨率倍数（#929）：就地改渲染器的 resolution，不重建 WebGL 上下文；场景按新 surface 重建一遍
      * （文字纹理跟着新密度）。首次 resize 之前只记下来，install 的那次 resize 会用上。
      */
-    setRenderScale(renderScale: LyricRenderScale) {
+    override setRenderScale(renderScale: LyricRenderScale) {
         if (this.destroyed || this.options.renderScale === renderScale) return;
         this.options.renderScale = renderScale;
-        if (this.lastWidth <= 0 || this.lastHeight <= 0) return;
-        const resolution = resolveSonnetRenderResolution(this.lastWidth, this.lastHeight, this.options.tuning, renderScale);
+        if (this.width <= 0 || this.height <= 0) return;
+        const resolution = resolveSonnetRenderResolution(this.width, this.height, this.options.tuning, renderScale);
         if (resolution === this.app.renderer.resolution) return;
-        this.app.renderer.resize(this.lastWidth, this.lastHeight, resolution);
+        this.app.renderer.resize(this.width, this.height, resolution);
         this.rebuildScenes();
     }
 
@@ -718,57 +649,46 @@ export class SonnetPixiRuntime {
         this.rebuildScenes();
     }
 
+    /**
+     * 静态模式编在场景里（转场、智能动感都按它建），就地改不了：变了由外壳重建运行时（VisualizerSonnet 的 rebuildKey）。
+     * 快换下的那个运行时不跟着改，免得它最后几帧按另一种模式画。
+     */
+    override setStaticMode() { }
+
     /** Rebuilds every scene against the current options on the live context. */
     private rebuildScenes() {
-        // Staged against the old options, so it can no longer be adopted.
-        if (this.songSwap?.staged) {
-            this.destroyScene(this.songSwap.staged.scene);
-            this.songSwap.staged = null;
-        }
+        this.dropStagedScene();
         this.clearScenes();
         // Before the first resize pass there is nothing sized to redraw; the install pass
         // draws both against real dimensions.
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawCredits(this.lastWidth, this.lastHeight);
-            this.drawOverlay(this.lastWidth, this.lastHeight);
+        if (this.width > 0 && this.height > 0) {
+            this.drawCredits();
+            this.drawOverlay();
         }
         if (this.options.paused) this.renderOnce();
     }
 
     /** Hot-swaps the modulation map every time a mod slider moves, without recreating the Pixi context. */
     setModulation(modulation: Record<string, number>) {
-        if (this.destroyed) return;
+        // The shell pushes this next to the 智能动感开关 too; an unchanged map has nothing to redraw.
+        if (this.destroyed || this.options.modulation === modulation) return;
         this.options.modulation = modulation;
         if (this.options.paused) this.renderOnce();
     }
 
-    setPaused(paused: boolean) {
+    override destroy() {
         if (this.destroyed) return;
-        this.options.paused = paused;
-        if (paused) {
-            this.app.stop();
-            this.renderOnce();
-        } else {
-            this.app.start();
-        }
-    }
-
-    destroy() {
-        if (this.destroyed) return;
-        this.destroyed = true;
         sonnetDebugState.activeShot = null;
         sonnetDebugState.paragraphIndex = -1;
+        super.destroy();
+    }
+
+    protected override releaseLayers() {
         // Release whoever is awaiting the handover before tearing the app down, otherwise that
         // promise never settles and the caller's drain loop stays parked on it.
         this.settleSongSwap();
-        this.resizeObserver?.disconnect();
-        this.resizeObserver = null;
-        this.app.stop();
-        this.app.ticker.remove(this.renderFrame);
-        this.clearScenes();
         destroySonnetContainerChildren(this.creditsContainer);
         this.iconTextures.clear();
         this.releaseIconUrls(this.iconUrls);
-        this.app.destroy({ removeView: true }, { children: true, texture: true });
     }
 }

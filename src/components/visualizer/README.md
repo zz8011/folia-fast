@@ -147,10 +147,10 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 ### Pixi 段落场景骨架（`pixi/`）
 
-按段落缓存场景、换歌就地交接的 Pixi 样式（花火、绘光）不各写一遍宿主控制流：外壳和运行时各搭在一段公共骨架上，样式自己的 `Visualizer*.tsx` / `create*PixiRuntime.ts` 里只剩建场景、每帧和图层。换一个样式接进来时照着它们：子类 `extends PixiSceneRuntime`，React 外壳调 `usePixiSceneShell`；样式之间不同的地方写成骨架的钩子或外壳的选项，不在骨架里按样式分支。
+按段落缓存场景、换歌就地交接的 Pixi 样式（花火、绘光、凝彩、商籁）不各写一遍宿主控制流：外壳和运行时各搭在一段公共骨架上，样式自己的 `Visualizer*.tsx` / `create*PixiRuntime.ts` 里只剩建场景、每帧和图层。换一个样式接进来时照着它们：子类 `extends PixiSceneRuntime`，React 外壳调 `usePixiSceneShell`；样式之间不同的地方写成骨架的钩子或外壳的选项，不在骨架里按样式分支。
 
-- `pixi/usePixiSceneShell.tsx`：React 外壳（`usePixiSceneShell`）。挂共享 shell 与字幕层，用 `useVisualizerSongCommit` 取真正在画的那首歌并编译成程序，经 `pixi/pixiRuntimeHost.ts` 的 `useVisualizerPixiHost` 建运行时。rebuildKey 只放建 WebGL 上下文时才定得下的输入；歌、tuning、分辨率、暂停、静态模式都就地推给运行时。运行时建不出来时显示文字兜底
-- `pixi/pixiSceneRuntime.ts`：运行时骨架（`PixiSceneRuntime`）。`createPixiStageApp` 先建 WebGL 上下文再交给 Pixi；基类管第一帧的几步（画出来之后画布才放上页面，中途取消或出错就整个销毁）、跟随宿主尺寸、暂停 / 继续、防抖重建、按段落的场景缓存（`pixiSceneCache.ts`，当前段 ±1）和两帧换歌交接（`pixiSongSwap.ts`）。每帧画什么、场景怎么建怎么销毁、不进场景的图层什么时候重画，是子类实现的抽象成员
+- `pixi/usePixiSceneShell.tsx`：React 外壳（`usePixiSceneShell`）。挂共享 shell 与字幕层，用 `useVisualizerSongCommit` 取真正在画的那首歌并编译成程序，经 `pixi/pixiRuntimeHost.ts` 的 `useVisualizerPixiHost` 建运行时。rebuildKey 只放建 WebGL 上下文时才定得下的输入；歌、tuning、分辨率、暂停、静态模式都就地推给运行时。运行时建不出来时显示文字兜底。把文字、歌词字号、静态模式编进场景的样式（凝彩、商籁）走外壳的选项：纯音乐编成什么（`compileInstrumental`）、重建键里再加哪几项（`rebuildKey`）、字幕层用哪两组字号（`subtitleFontSizes`）、建好之后多推的实时输入（`push`）
+- `pixi/pixiSceneRuntime.ts`：运行时骨架（`PixiSceneRuntime`）。`createPixiStageApp` 先建 WebGL 上下文再交给 Pixi；基类管第一帧的几步（画出来之后画布才放上页面，中途取消或出错就整个销毁）、跟随宿主尺寸、暂停 / 继续、防抖重建、按段落的场景缓存（`pixiSceneCache.ts`，当前段 ±1）和两帧换歌交接（`pixiSongSwap.ts`）。每帧画什么、场景怎么建怎么销毁、不进场景的图层什么时候重画，是子类实现的抽象成员；带缺省实现的钩子：第一帧之前先读样式自己的东西（`loadAssets`，凝彩的图片纹理、商籁的主题图标）、交接时连同别的东西一起备（`stageEntry`，凝彩连片尾卡一起备，提交时经 `credits.invalidate(staged)` 装上去）、尺寸变了之后场景怎么跟上（`afterResized`，缺省防抖重建；场景在 `onResized` 里已经清掉的样式覆写成空）
 
 ## Mode-specific navigation
 
@@ -213,13 +213,13 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 ### Sonnet
 
-`sonnet/VisualizerSonnet.tsx` 负责 React shell/subtitle，`createSonnetPixiRuntime.ts` 创建 Pixi runtime（只管生命周期、段落场景缓存、换歌溶解和每帧调度；shot 逐帧姿态 `sonnetShotFrame.ts`、场景转场选择 `sonnetSceneFrame.ts`、画框 `sonnetFrameOverlay.ts`、片尾模糊 `sonnetOutroBlur.ts`、主题图标纹理 `sonnetIconTextures.ts`）；其余 `sonnet*` 文件按 scene builder、shot flow、glyph/typography、post-process、resource pool 分工。注意 Pixi runtime、纹理和 RAF 的销毁。
+`sonnet/VisualizerSonnet.tsx` 负责 React shell/subtitle，`createSonnetPixiRuntime.ts` 创建 Pixi runtime（只管段落场景缓存、换歌溶解和每帧调度；外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」），换歌是商籁自己的墙钟遮盖溶解，所以覆写了骨架的 `swapSong`；shot 逐帧姿态 `sonnetShotFrame.ts`、场景转场选择 `sonnetSceneFrame.ts`、画框 `sonnetFrameOverlay.ts`、片尾模糊 `sonnetOutroBlur.ts`、主题图标纹理 `sonnetIconTextures.ts`）；其余 `sonnet*` 文件按 scene builder、shot flow、glyph/typography、post-process、resource pool 分工。注意 Pixi runtime、纹理和 RAF 的销毁。
 
 ### Tempera
 
 完整说明见 [`tempera/README.md`](tempera/README.md)——编译期分镜、拼贴排版、逐字时序、网点图形语汇、文字反色 filter、渐变调色、片尾卡、画布图片池都在那里。快速定位：
 
-- `tempera/VisualizerTempera.tsx`：React shell / subtitle；`createTemperaPixiRuntime.ts`：Pixi runtime（scene cache ±1、绝对时间驱动）
+- `tempera/VisualizerTempera.tsx`：React shell / subtitle；`createTemperaPixiRuntime.ts`：Pixi runtime（scene cache ±1、绝对时间驱动）。这两个文件里只有凝彩自己的部分，外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」）
 - `temperaProgram.ts` + `types.ts`：段落 / shot / slice 编译，121 种 shot kind
 - `temperaLayout.ts` + `temperaMotion.ts`：拼贴排版与逐字入场求解
 - `temperaDifferenceFilter.ts`：文字对背景逐像素反色，改动前务必先读那份说明里的约束

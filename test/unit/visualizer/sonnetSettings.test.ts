@@ -119,8 +119,8 @@ describe('Sonnet live render scale (#929)', () => {
             destroyed: false,
             options: { tuning: { ...DEFAULT_SONNET_TUNING }, renderScale: 1, paused: false },
             app: { renderer },
-            lastWidth: width,
-            lastHeight: height,
+            width,
+            height,
             rebuildScenes: rebuilds,
         });
         return { runtime, resize, rebuilds };

@@ -1,158 +1,96 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { MotionValue } from 'framer-motion';
-import { useTranslation } from 'react-i18next';
+import { useCallback, useRef } from 'react';
+import type React from 'react';
 import { DEFAULT_SONNET_TUNING } from '../../../types';
-import type { Line } from '../../../types';
-import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
-import { resolveLyricAntialias } from '../../../utils/lyricRenderQuality';
-import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import type { Line, SonnetTuning } from '../../../types';
 import type { VisualizerSharedProps } from '../definition';
-import { useVisualizerPixiHost } from '../pixi/pixiRuntimeHost';
-import { useLyricRenderQuality } from '../renderQuality/useLyricRenderQuality';
-import { useVisualizerRuntime } from '../runtime';
-import { useVisualizerSongCommit } from '../songHandover';
+import { usePixiSceneShell } from '../pixi/usePixiSceneShell';
 import { useFoliumTunings } from '@/mods/folium/registries/tunings';
 import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import { smartBeatActive } from '../../../services/beatFx/beatEffects';
-import VisualizerShell from '../VisualizerShell';
-import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
 import type {
     SonnetPixiRuntime,
     SonnetSongContext,
-    SonnetSongMetadata,
 } from './createSonnetPixiRuntime';
 import { compileSonnetProgram } from './sonnetProgram';
+import type { SonnetProgram } from './types';
 
 // src/components/visualizer/sonnet/VisualizerSonnet.tsx
 // Mounts the lazily loaded Pixi director while React retains shell and subtitle responsibilities.
+// 外壳本身（字幕层、兜底文字、换歌、暂停）在 pixi/usePixiSceneShell 里；这里只剩商籁自己的输入：
+// 模组调参、智能节拍开关、编译，和哪些设置变了要重建运行时。
 const EMPTY_SONNET_LINES: Line[] = [];
+
+/** 纯音乐 / 歌词还没到：整首都是 ♪ 虚拟行，构图照常换。 */
+const INSTRUMENTAL_SONNET_LINES: Line[] = Array.from({ length: 60 }, (_, index) => ({
+    id: `virtual-staff-${index}`,
+    startTime: index * 8,
+    endTime: index * 8 + 6,
+    fullText: '♪',
+    words: [],
+    isChorus: false,
+}));
+
+/** 商籁沿用自己原来那两组字幕字号（跟着歌词字号缩放）；各模式共用的那一组是给别的样式的，换过去字号就变了。 */
+const resolveSonnetSubtitleFontSizes = (lyricsFontScale: number) => ({
+    translationFontSize: `clamp(${1.05 * lyricsFontScale}rem, ${2.2 * lyricsFontScale}vw, ${1.25 * lyricsFontScale}rem)`,
+    upcomingFontSize: `clamp(${0.9 * lyricsFontScale}rem, ${1.8 * lyricsFontScale}vw, ${1.05 * lyricsFontScale}rem)`,
+});
 
 const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
     const {
-        currentTime,
-        currentLineIndex,
-        lines,
-        theme,
-        audioPower,
-        audioBands,
         showText = true,
         lyricsFontScale = 1,
         staticMode = false,
-        paused = false,
-        seed = 'sonnet',
-        songTitle,
-        songArtist,
-        songAlbum,
-        isPlayerChromeHidden = false,
-        hideTranslationSubtitle = false,
-        subtitleOverlayLayout,
-        subtitleTheme,
-        subtitleFontScale,
-        subtitleOverlayOpacity,
-        subtitleOverlayBackground,
-        subtitleUpcomingLyricsBlur,
         background,
-        isPreviewMode = false,
         sonnetTuning = DEFAULT_SONNET_TUNING,
     } = props;
     const transparentBackground = background?.transparent ?? false;
-    const { t } = useTranslation();
     // Mod-driven per-frame multipliers (K3Panel etc.). Read once per render; the
     // runtime hot-swaps them via setModulation so the Pixi context is never rebuilt.
     // Keys are the Folium tunables declared in ./entry.tsx.
     const modulation = useFoliumTunings('sonnet');
-    const hostRef = useRef<HTMLDivElement>(null);
-    const pausedRef = useRef(paused);
-    pausedRef.current = paused;
-    const sonnetTuningRef = useRef(sonnetTuning);
-    sonnetTuningRef.current = sonnetTuning;
-    // 分辨率与抗锯齿（#929）：全局挡位叠上本样式的覆盖。倍数乘在 textureResolution 上；抗锯齿「自动」是原来的
-    // !postProcessEnabled（开了后处理画面画进滤镜自己的多重采样目标，画布 MSAA 只剩画框边缘受益）。
-    // 预览（样式架小图、样式窗口、主题乐园）保持原来的密度和抗锯齿，不跟这两个设置。
-    const renderQuality = useLyricRenderQuality(sonnetTuning.render);
-    const renderScale = isPreviewMode ? 1 : renderQuality.scale;
-    const antialiasMode = isPreviewMode ? 'auto' : renderQuality.antialias;
-    const antialias = resolveLyricAntialias(antialiasMode, !sonnetTuning.postProcessEnabled);
-    const renderScaleRef = useRef(renderScale);
-    renderScaleRef.current = renderScale;
     // 智能动感模式 is one setting for every visualizer, so it is not part of the Sonnet tuning prop.
     const smartBeatEnabled = useVisualizerSettingsStore(state => smartBeatActive(state.smartBeat));
     const smartBeatEnabledRef = useRef(smartBeatEnabled);
     smartBeatEnabledRef.current = smartBeatEnabled;
-    const latestSongMetadataRef = useRef<SonnetSongMetadata>({
-        title: songTitle,
-        artist: songArtist,
-        album: songAlbum,
-    });
-    latestSongMetadataRef.current = {
-        title: songTitle,
-        artist: songArtist,
-        album: songAlbum,
-    };
-    const [runtimeFailed, setRuntimeFailed] = useState(false);
 
-    // The song actually on screen. It lags the props across a switch so the scene is never
-    // rebuilt against lyrics that have not arrived yet - see songHandover.ts.
-    const committedSong = useVisualizerSongCommit({
-        seed,
-        lines,
-        currentTime,
-        readyGraceMs: 3000,
-    });
-    const committedSeed = committedSong.seed;
-    const committedLines = committedSong.lines;
-    const isInstrumental = committedSong.isInstrumental;
-
-    const virtualLines = useMemo(() => {
-        if (!isInstrumental) return EMPTY_SONNET_LINES;
-        const generated: Line[] = [];
-        for (let i = 0; i < 60; i++) {
-            generated.push({
-                id: `virtual-staff-${i}`,
-                startTime: i * 8,
-                endTime: i * 8 + 6,
-                fullText: '♪',
-                words: [],
-                isChorus: false,
-            });
-        }
-        return generated;
-    }, [isInstrumental]);
-
-    const programLines = showText
-        ? (committedLines.length > 0 ? committedLines : virtualLines)
-        : EMPTY_SONNET_LINES;
-    const program = useMemo(
-        () => compileSonnetProgram(programLines, committedSeed),
-        [programLines, committedSeed],
+    // 关了文字不画 ♪：纯音乐的虚拟行同样编成空程序。
+    const compile = useCallback(
+        (lines: Line[], songSeed: string | number | undefined) => compileSonnetProgram(
+            showText ? lines : EMPTY_SONNET_LINES,
+            songSeed,
+        ),
+        [showText],
     );
-    const { activeLine, recentCompletedLine, nextLines } = useVisualizerRuntime({
-        currentTime,
-        currentLineIndex,
-        lines,
-        getLineEndTime: getLineRenderEndTime,
-    });
-
-    // Song-scoped inputs, kept as one object so a track change is a single identity change.
-    const songContext = useMemo<SonnetSongContext>(
-        () => ({ seed: committedSeed, program, theme }),
-        [committedSeed, program, theme],
+    const compileInstrumental = useCallback(
+        (songSeed: string | number | undefined) => compile(INSTRUMENTAL_SONNET_LINES, songSeed),
+        [compile],
     );
+    // 样式自己的实时输入：运行时建好之后按最新值推一次，之后哪个变了再推（两个都是重建场景或只换一张表，不重建上下文）。
+    const push = useCallback((runtime: SonnetPixiRuntime) => {
+        runtime.setSmartBeatEnabled(smartBeatEnabled);
+        runtime.setModulation(modulation);
+    }, [smartBeatEnabled, modulation]);
 
-    const runtimeRef = useVisualizerPixiHost<SonnetPixiRuntime, SonnetSongContext>({
-        hostRef,
+    // 分辨率与抗锯齿（#929）：全局挡位叠上本样式的覆盖。倍数乘在 textureResolution 上；抗锯齿「自动」是原来的
+    // !postProcessEnabled（开了后处理画面画进滤镜自己的多重采样目标，画布 MSAA 只剩画框边缘受益）。
+    // 预览（样式架小图、样式窗口、主题乐园）保持原来的密度和抗锯齿，不跟这两个设置。
+    return usePixiSceneShell<SonnetPixiRuntime, SonnetProgram, SonnetTuning, SonnetSongContext>({
+        props,
+        defaultSeed: 'sonnet',
+        tuning: sonnetTuning,
         label: 'Sonnet',
+        compile,
+        compileInstrumental,
         // Only inputs that genuinely need a new WebGL context. The song is handed to the live
         // runtime instead - see SonnetPixiRuntime.swapSong.
         // Of the tuning, only what shapes the canvas or the icon textures (whether the canvas is
         // antialiased - post-processing decides that unless the 抗锯齿 setting forces it); the rest
         // goes through setTuning, which rebuilds the scenes on the live context. The 分辨率 multiplier
         // is pushed in place through setRenderScale.
-        rebuildKey: [
-            currentTime,
+        rebuildKey: ({ antialiasMode }) => [
             lyricsFontScale,
             sonnetTuning.textureResolution,
-            antialias,
             // 场景上的滤镜按设置本身（自动 / 开 / 关）决定要不要多重采样，画布的开关分不出「自动」。
             antialiasMode,
             sonnetTuning.showOnlyText,
@@ -160,125 +98,38 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
             staticMode,
             transparentBackground,
         ],
-        song: songContext,
-        create: async (host, song, signal) => {
+        antialiasWhenAuto: tuning => !tuning.postProcessEnabled,
+        isBlank: program => program.paragraphs.length === 0,
+        subtitleFontSizes: resolveSonnetSubtitleFontSizes,
+        push,
+        create: async (song, { host, signal, antialias, antialiasMode, currentTime, latest }) => {
             const { SonnetPixiRuntime } = await import('./createSonnetPixiRuntime');
-            const metadata = latestSongMetadataRef.current;
-            const runtime = await SonnetPixiRuntime.create({
+            const live = latest();
+            return SonnetPixiRuntime.create({
                 host,
-                songSeed: song.seed,
-                program: song.program,
-                theme: song.theme,
-                tuning: sonnetTuningRef.current,
-                renderScale: renderScaleRef.current,
+                song,
+                tuning: live.tuning,
+                renderScale: live.renderScale,
                 antialias,
                 antialiasMode,
                 smartBeatEnabled: smartBeatEnabledRef.current,
                 currentTime,
-                audioPower,
-                audioBands,
+                audioPower: props.audioPower,
+                audioBands: props.audioBands,
                 lyricsFontScale,
                 staticMode,
                 transparentBackground,
-                paused: pausedRef.current,
-                songTitle: metadata.title,
-                songArtist: metadata.artist,
-                songAlbum: metadata.album,
+                paused: live.paused,
+                songTitle: live.metadata.title,
+                songArtist: live.metadata.artist,
+                songAlbum: live.metadata.album,
                 signal,
                 modulation,
             });
-            runtime.setSongMetadata(latestSongMetadataRef.current);
-            // The tuning may have moved on while Pixi was importing or initializing.
-            runtime.setTuning(sonnetTuningRef.current);
-            runtime.setRenderScale(renderScaleRef.current);
-            runtime.setSmartBeatEnabled(smartBeatEnabledRef.current);
-            // The pause state may have changed while Pixi was importing or initializing.
-            runtime.setPaused(pausedRef.current);
-            return runtime;
         },
         swap: (runtime, song, signal) => runtime.swapSong(song, signal),
-        destroy: runtime => runtime.destroy(),
-        onFailedChange: setRuntimeFailed,
+        fallbackFontWeight: 600,
     });
-
-    useEffect(() => {
-        runtimeRef.current?.setSongMetadata(latestSongMetadataRef.current);
-    }, [songAlbum, songArtist, songTitle]);
-
-    useEffect(() => {
-        runtimeRef.current?.setPaused(paused);
-    }, [paused]);
-
-    useEffect(() => {
-        runtimeRef.current?.setTuning(sonnetTuning);
-    }, [sonnetTuning]);
-
-    useEffect(() => {
-        runtimeRef.current?.setRenderScale(renderScale);
-    }, [renderScale]);
-
-    useEffect(() => {
-        runtimeRef.current?.setSmartBeatEnabled(smartBeatEnabled);
-    }, [smartBeatEnabled]);
-
-    useEffect(() => {
-        runtimeRef.current?.setModulation(modulation);
-    }, [modulation]);
-
-    useEffect(() => currentTime.on('change', () => {
-        if (paused) runtimeRef.current?.renderOnce();
-    }), [currentTime, paused]);
-
-    const fallbackFontFamily = resolveThemeFontStack(theme);
-    const fallbackFontWeight = resolveThemeFontWeight(theme, 600);
-    const finalLine = lines.at(-1);
-    const creditsRecentCompletedLine = recentCompletedLine === finalLine
-        ? null
-        : recentCompletedLine;
-
-    return (
-        <VisualizerShell
-            theme={theme}
-            audioPower={audioPower}
-            audioBands={audioBands}
-            sharedProps={props}
-        >
-            <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
-                <div ref={hostRef} className="absolute inset-0 z-10" aria-hidden="true" />
-                {(runtimeFailed || program.paragraphs.length === 0) && (
-                    <div
-                        className="absolute inset-0 flex items-center justify-center px-10 text-center transition-opacity duration-300"
-                        style={{
-                            color: theme.primaryColor,
-                            fontFamily: fallbackFontFamily,
-                            fontWeight: fallbackFontWeight,
-                            fontSize: `clamp(2rem, ${5.4 * lyricsFontScale}vw, 5.6rem)`,
-                        }}
-                    >
-                        {showText && !isInstrumental ? (activeLine?.fullText || t('ui.waitingForMusic')) : null}
-                    </div>
-                )}
-            </div>
-
-            <VisualizerSubtitleOverlay
-                showText={showText}
-                activeLine={activeLine}
-                recentCompletedLine={creditsRecentCompletedLine}
-                nextLines={nextLines}
-                theme={theme}
-                subtitleTheme={subtitleTheme}
-                translationFontSize={`clamp(${1.05 * lyricsFontScale}rem, ${2.2 * lyricsFontScale}vw, ${1.25 * lyricsFontScale}rem)`}
-                upcomingFontSize={`clamp(${0.9 * lyricsFontScale}rem, ${1.8 * lyricsFontScale}vw, ${1.05 * lyricsFontScale}rem)`}
-                subtitleFontScale={subtitleFontScale}
-                subtitleOverlayOpacity={subtitleOverlayOpacity}
-                subtitleOverlayBackground={subtitleOverlayBackground}
-                subtitleUpcomingLyricsBlur={subtitleUpcomingLyricsBlur}
-                isPlayerChromeHidden={isPlayerChromeHidden}
-                hideTranslationSubtitle={hideTranslationSubtitle}
-                subtitleOverlayLayout={subtitleOverlayLayout}
-            />
-        </VisualizerShell>
-    );
 };
 
 export default VisualizerSonnet;
