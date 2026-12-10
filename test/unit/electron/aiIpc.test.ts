@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
 const { createAiHost } = require('../../../electron/ai/aiIpc.cjs');
-const { SEGMENTATION_MAX_OUTPUT_TOKENS } = require('../../../shared/lyricSegmentationPrompt.cjs');
+const { SEGMENTATION_MAX_OUTPUT_TOKENS } = require('../../../shared/lyricSegmentationPrompt.mjs');
 
 type Sender = { id: number } | null;
 type IpcEvent = { sender: Sender };

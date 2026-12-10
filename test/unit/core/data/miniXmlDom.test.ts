@@ -22,6 +22,10 @@ interface MainLocaleModule {
     };
 }
 
+// 第一方运行时代码禁止导入 axios / @xmldom/xmldom 的每一种写法：from、require()、import()、副作用导入 import 'axios'，连同子路径。
+// 包名后面只认引号或斜杠：'axiosHooks'、'./axios' 这类本地名和别的包不算。
+const forbiddenHttpImport = /\b(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s*)['"`](?:axios|@xmldom\/xmldom)(?:['"`]|\/)/;
+
 describe('miniXmlDom', () => {
     it('resolves element and attribute namespaces along the parent chain', () => {
         const doc = parse(
@@ -129,15 +133,39 @@ describe('miniXmlDom', () => {
     });
 
     it('never imports axios or @xmldom/xmldom anywhere in first-party runtime code (src/, electron/, shared/)', () => {
-        const blackBox = /(?:\bfrom\s+|\brequire\s*\(\s*|\bimport\s*\(\s*)['"](?:axios|@xmldom\/xmldom)['"]/;
         const root = fileURLToPath(new URL('../../../../', import.meta.url));
         for (const dir of ['src', 'electron', 'shared']) {
             const files = readdirSync(path.join(root, dir), { recursive: true, encoding: 'utf8' }).filter((entry) => /\.(?:ts|tsx|cjs|mjs|js)$/.test(entry));
             expect(files.length).toBeGreaterThan(0);
             for (const file of files) {
-                expect(readFileSync(path.join(root, dir, file), 'utf8'), `${dir}/${file}`).not.toMatch(blackBox);
+                expect(readFileSync(path.join(root, dir, file), 'utf8'), `${dir}/${file}`).not.toMatch(forbiddenHttpImport);
             }
         }
+    });
+
+    it('the ratchet itself catches side-effect, subpath, dynamic and require imports, and lets look-alike names through', () => {
+        const caught = [
+            "import axios from 'axios';",
+            'import { isAxiosError } from "axios";',
+            "import 'axios';",
+            "import 'axios/lib/core/Axios.js';",
+            "import axios from 'axios/index.js';",
+            "const axios = require('axios');",
+            "require('axios/lib/core/Axios.js')",
+            "const mod = await import('@xmldom/xmldom');",
+            "export * from '@xmldom/xmldom/dom-parser';",
+            "import { DOMParser } from '@xmldom/xmldom';",
+        ];
+        const allowed = [
+            "import axiosHooks from './axiosHooks';",
+            "import { get } from '../axios';",
+            "const local = require('./axios.cjs');",
+            "import { parse } from '@xmldom/xmldom-x';",
+            "const name = 'axios';",
+            '// 只是文字里提到 axios',
+        ];
+        for (const source of caught) expect(source, source).toMatch(forbiddenHttpImport);
+        for (const source of allowed) expect(source, source).not.toMatch(forbiddenHttpImport);
     });
 });
 

@@ -1,6 +1,7 @@
 'use strict';
 
-const { sanitizeDualTheme: sanitizeGeneratedDualTheme } = require('../../shared/themeSanitizer.cjs');
+// shared/ ships ESM only; the main process takes these with require(esm).
+const { sanitizeDualTheme: sanitizeGeneratedDualTheme } = require('../../shared/themeSanitizer.mjs');
 const { THEME_JSON_SCHEMA, THEME_JSON_SCHEMA_NAME, THEME_MAX_OUTPUT_TOKENS, buildThemeSourcePrompt, buildThemeSystemPrompt, getGeminiResponseSchema } = require('../themePrompt.cjs');
 const {
     aiProviderLabel,
@@ -17,7 +18,7 @@ const {
     buildSegmentationSourcePrompt,
     buildSegmentationSystemPrompt,
     parseSegmentationResponse,
-} = require('../../shared/lyricSegmentationPrompt.cjs');
+} = require('../../shared/lyricSegmentationPrompt.mjs');
 const { createSenderGuardedHandler } = require('../ipcAccessGuard.cjs');
 
 // electron/ai/aiIpc.cjs：AI 的 IPC（主题生成、歌词断句、连接测试、模型发现），以及它们共用的“按设置走系统代理”的 fetch。
@@ -147,7 +148,7 @@ function createAiHost(deps) {
 
         // Word-segments the current song's lyric lines with whichever model the user configured. Shares
         // its prompt with the web handlers and with the client's copy-to-a-model-site path through
-        // shared/lyricSegmentationPrompt.cjs, so all four routes ask for exactly the same thing.
+        // shared/lyricSegmentationPrompt.mjs, so all four routes ask for exactly the same thing.
         ipcMain.handle('segment-lyrics', firstParty('segment-lyrics', async (event, lines) => {
             // Held outside the try so the failure path can print what the model actually said. Without it a
             // rejected response gives the user a stack trace and nothing to act on.

@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
 const client = require('../../../electron/aiTextClient.cjs');
-const segmentation = require('../../../shared/lyricSegmentationPrompt.cjs');
+const segmentation = require('../../../shared/lyricSegmentationPrompt.mjs');
 
 const GEMINI_ADDRESS = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
 const OPENAI_ADDRESS = 'https://api.openai.com/v1/chat/completions';

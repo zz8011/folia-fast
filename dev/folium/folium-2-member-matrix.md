@@ -456,7 +456,7 @@
 4. Electron `net.request`（bodian）。
 5. 「主窗口在不在」的查询和「主窗口关了」的通知（ytm）。
 6. 宿主反向列出、删除、清空模组的缓存条目（spotify）。
-7. 平台代码 `require` 的宿主共用模块：`electron/backendLifecycle.cjs`（netease、qq）、`electron/osEncryption.cjs`（kugou、qq，就是 `api.seal` 要包的东西）、`electron/networkRecorder.cjs`（netease 的 worker 自己建一份）、`shared/networkErrorText.cjs`（netease）、`electron/transcode/protocol.cjs` 的 `parseRangeHeader`（ytm、spotify）。方案 §6.1 规定 `sources/**` 不得 import `electron/**`，这五个要进 kit 或由 `api` 给。
+7. 平台代码 `require` 的宿主共用模块：`electron/backendLifecycle.cjs`（netease、qq）、`electron/osEncryption.cjs`（kugou、qq，就是 `api.seal` 要包的东西）、`electron/networkRecorder.cjs`（netease 的 worker 自己建一份）、`shared/networkErrorText.cjs`（netease；后来音源自带 `sources/netease/main/networkErrorText.cjs`，宿主这份已删）、`electron/transcode/protocol.cjs` 的 `parseRangeHeader`（ytm、spotify）。方案 §6.1 规定 `sources/**` 不得 import `electron/**`，这五个要进 kit 或由 `api` 给。
 8. 用户自己服务器的自签名证书（fnmusic），要不要进启用确认。
 9. 媒体请求出错的日志（kugou），可以不要。
 

@@ -7,8 +7,7 @@ import { neteasePackageRoot } from './packageRoot';
 // sources/netease/main/index.ts
 // 网易云音乐音源模组的 main 入口：迁之前 main.cjs 里的那几块（createNeteaseBackend、应用一启动就开线程并拉起、
 // get-netease-port / get-netease-api-status / restart-netease-api 三个通道与 netease-api-status-changed 推送、诊断与自检）
-// 接到 api.* 上；main/ 下的 .cjs 是搬来的，只把它们 require 宿主的 backendLifecycle.cjs、networkRecorder.cjs、
-// networkErrorText.cjs 换成自带的拷贝：
+// 接到 api.* 上；main/ 下的 .cjs 是搬来的，只把它们 require 宿主的 backendLifecycle.cjs、networkRecorder.cjs 换成自带的拷贝：
 //   - @neteasecloudmusicapienhanced/api：package.json 声明成 asar，构建把它装进 deps.<指纹>.asar。包在工作线程里加载和运行
 //     （worker.cjs，源码 neteaseApiWorker.cjs）：这里经 @folia/source-deps 找到包在归档里的目录，开线程时交过去
 //     （workerData.packageRoot），线程从那里按路径加载、替换它的 util/request 与 login_qr_check；

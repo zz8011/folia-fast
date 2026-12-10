@@ -1,5 +1,7 @@
 // shared/themeSanitizer.mjs
-// Runtime theme sanitizer shared by ESM serverless handlers.
+// Runtime theme sanitizer, the single source: imported as ESM by the serverless handlers and workers,
+// required by Electron's CommonJS main process (require(esm)). That is why it must stay free of
+// top-level await, which require(esm) cannot load.
 
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
