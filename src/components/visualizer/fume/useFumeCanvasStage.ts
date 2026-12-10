@@ -285,8 +285,7 @@ export const useFumeCanvasStage = (
         };
 
         const frames = createFrameLoop();
-        draw();
-        frames.wake(draw);
+        if (draw()) frames.wake(draw);
         return () => {
             frames.dispose();
             lastFrameAt = null;

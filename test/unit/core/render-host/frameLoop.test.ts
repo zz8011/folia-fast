@@ -147,6 +147,36 @@ describe('createFrameLoop：按需排一帧', () => {
             vi.unstubAllGlobals();
         }
     });
+
+    it('全局的 rAF / cAF 带着全局对象调用：挂在 Window 上、要看 this 的实现也能用', () => {
+        const queue = new Map<number, FrameCallback>();
+        let nextHandle = 0;
+        const receivers: unknown[] = [];
+        // 浏览器把 rAF 挂在 Window 上，this 不是 Window 就抛 Illegal invocation。
+        const browser = {
+            requestAnimationFrame(this: unknown, callback: FrameCallback): number {
+                receivers.push(this);
+                nextHandle += 1;
+                queue.set(nextHandle, callback);
+                return nextHandle;
+            },
+            cancelAnimationFrame(this: unknown, handle: number): void {
+                receivers.push(this);
+                queue.delete(handle);
+            },
+        };
+        vi.stubGlobal('requestAnimationFrame', browser.requestAnimationFrame);
+        vi.stubGlobal('cancelAnimationFrame', browser.cancelAnimationFrame);
+        try {
+            const loop = createFrameLoop();
+            expect(loop.wake(() => true)).toBe(true);
+            loop.dispose();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+        expect(receivers).toEqual([globalThis, globalThis]);
+        expect(queue.size).toBe(0);
+    });
 });
 
 describe('createFrameLoop：dispose 与迟到的帧', () => {
@@ -224,6 +254,26 @@ describe('createFrameLoop：出错', () => {
         exploding = false;
         expect(loop.wake(() => true)).toBe(true);
         expect(fake.size).toBe(1);
+        loop.dispose();
+    });
+
+    it('caf 抛错：stop 照样清掉句柄，错误冒出去之后 wake 还排得进帧', () => {
+        const queue: FrameCallback[] = [];
+        const loop = createFrameLoop({
+            raf: callback => {
+                queue.push(callback);
+                return queue.length;
+            },
+            caf: () => {
+                throw new Error('caf exploded');
+            },
+        });
+        loop.wake(() => true);
+        expect(() => loop.stop()).toThrow('caf exploded');
+        // 句柄要是还留着，这次 wake 会被当成「已有帧」去重掉，循环从此再也不跑。
+        expect(loop.wake(() => false)).toBe(true);
+        expect(queue).toHaveLength(2);
+        required(queue.pop())(16);
         loop.dispose();
     });
 
