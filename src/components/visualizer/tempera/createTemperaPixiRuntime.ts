@@ -86,8 +86,7 @@ export interface TemperaRuntimeOptions extends PixiStageOptions {
 }
 
 /**
- * 渲染器实际用的 resolution：`textureResolution` 是样式原来的像素密度（base），乘上分辨率倍数（#929）
- * 后再吸附到纹理池档位。
+ * 渲染器实际用的 resolution：样式的像素密度（`textureResolution`）乘上用户选的分辨率倍数，再吸附到纹理池档位。
  *
  * It depends on the viewport as well as the setting, so it is recomputed on every resize and
  * every tuning change rather than read off the tuning - and the fixed-resolution filter
@@ -167,7 +166,7 @@ export class TemperaPixiRuntime extends PixiSceneRuntime<TemperaRuntimeOptions, 
                 // With post-processing the scene is drawn into the filters' own multisampled target and
                 // the back buffer only gets the filtered picture and the frame marks: its 4-sample buffer
                 // would cost about 70 MB of video memory for those. The marks' edges are then not
-                // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way. The
+                // smoothed. That is the default; the 抗锯齿 setting can force it either way. The
                 // resolved value is in VisualizerTempera's rebuildKey, so a change rebuilds this runtime.
                 //
                 // The lyric layer's difference filter declares blendRequired; without the back
@@ -365,7 +364,11 @@ export class TemperaPixiRuntime extends PixiSceneRuntime<TemperaRuntimeOptions, 
         this.songSwap.advance();
         this.updateDepthSwitch();
         const program = this.options.song.program;
-        if (program.paragraphs.length === 0) return;
+        if (program.paragraphs.length === 0) {
+            // 擦除块是转场留在画框层上的瞬态：没有段落就没有转场替它收场，半途的那一块会一直盖着空程序。
+            this.overlay.drawWipe(0, 0, this.width, this.height, '#000000');
+            return;
+        }
         const paragraphIndex = findTemperaParagraphIndexAtTime(program, time);
         if (paragraphIndex !== this.activeIndex) {
             this.activeIndex = paragraphIndex;

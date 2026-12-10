@@ -854,5 +854,3 @@ describe('凝彩的 React 外壳', () => {
         expect(fake.runtime.destroy).toHaveBeenCalledTimes(1);
     });
 });
-
-
