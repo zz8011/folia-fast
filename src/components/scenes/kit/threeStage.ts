@@ -106,6 +106,18 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
     // 不能再碰 renderer：context 已经 forceContextLoss 交还，再 setSize / render 会 use-after-dispose。
     let disposed = false;
 
+    // 记住真正 setSize 进去的内容尺寸与像素比：尺寸、像素比都没变时跳过，因为设置画布宽高会重置绘图缓冲——
+    // 暂停态的隐喻首帧画完后，同尺寸的 ResizeObserver 通知若再 setSize 会把画面清空，且它不会再重绘。
+    let lastWidth = 0;
+    let lastHeight = 0;
+    let lastPixelRatio = options.pixelRatio ?? 1;
+    const applySize = (width: number, height: number) => {
+        if (width === lastWidth && height === lastHeight) return;
+        lastWidth = width;
+        lastHeight = height;
+        renderer.setSize(width, height, false);
+    };
+
     const onContextLost = (event: Event) => {
         if (disposed) return;
         event.preventDefault();
@@ -122,7 +134,8 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
         const width = Math.max(1, Math.round(entry.contentRect.width));
         const height = Math.max(1, Math.round(entry.contentRect.height));
         // 先更新绘图缓冲，再回调依赖方：MachiPost.setSize() 读的是 getDrawingBufferSize()，后调会滞后一拍（启动糊屏）。
-        renderer.setSize(width, height, false);
+        // 尺寸没变时 applySize 跳过 setSize，不重置缓冲（见上面 lastWidth/lastHeight 的注释）。
+        applySize(width, height);
         options.onResize?.(width, height);
     });
     observer.observe(container);
@@ -158,11 +171,13 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
         stop,
         setPixelRatio: ratio => {
             if (disposed) return;
+            if (ratio === lastPixelRatio) return;
+            lastPixelRatio = ratio;
             renderer.setPixelRatio(ratio);
         },
         setSize: (width, height) => {
             if (disposed) return;
-            renderer.setSize(width, height, false);
+            applySize(width, height);
         },
         dispose: () => {
             if (disposed) return;

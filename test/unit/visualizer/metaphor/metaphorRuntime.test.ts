@@ -220,6 +220,22 @@ describe('MetaphorRuntime 宿主接线', () => {
         expect(target.setSize).toHaveBeenCalledWith(400, 300);
     });
 
+    it('暂停态首帧渲染后收到同尺寸 ResizeObserver 通知：不重复 setSize 清空画布', async () => {
+        const runtime = await createRuntime({ paused: true });
+        const renderer = lastRenderer();
+        // create() 里 render() 画了首帧；构造器的初始 resize 已经 setSize 过一次。
+        expect(renderer.render).toHaveBeenCalled();
+        const setsAfterInit = renderer.setSize.mock.calls.length;
+        expect(setsAfterInit).toBe(1);
+        // 同尺寸的观察通知：宿主跳过 setSize，不重置绘图缓冲，否则暂停态的首帧会被清空且不再重绘。
+        FakeResizeObserver.instances[0].fire(320, 200);
+        expect(renderer.setSize.mock.calls.length).toBe(setsAfterInit);
+        // 尺寸真的变了仍会 setSize（不因上面的去重把真正的 resize 也吞掉）。
+        FakeResizeObserver.instances[0].fire(400, 300);
+        expect(renderer.setSize).toHaveBeenCalledWith(400, 300, false);
+        runtime.destroy();
+    });
+
     it('循环：pending 去重、暂停停帧、destroy 后不再排', async () => {
         const raf = vi.mocked(globalThis.requestAnimationFrame);
         const caf = vi.mocked(globalThis.cancelAnimationFrame);
