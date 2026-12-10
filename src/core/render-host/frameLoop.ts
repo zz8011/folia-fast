@@ -1,4 +1,5 @@
 // 单一全局 rAF 帧时钟：一套句柄、单调围栏、dt 钳位与预分配环形遥测。
+// 同一文件里还有不限帧的单帧循环 createFrameLoop（按需排一帧，返回 true 才接下一帧），给自己管 dt 的可视化器用。
 import { fail } from './caps.ts';
 export interface FrameClockOptions {
     readonly raf?: (callback: (nowMs: number) => void) => number;
@@ -173,6 +174,76 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
                 lastDtMs,
                 active: handle !== null,
             };
+        },
+    };
+}
+
+export interface FrameLoopOptions {
+    readonly raf?: (callback: (nowMs: number) => void) => number;
+    readonly caf?: (handle: number) => void;
+}
+export interface FrameLoop {
+    /**
+     * 排一帧（已排不重排）；`onFrame` 返回 true 就接着排下一帧，false 就停（下次 wake 再起）。
+     * 返回 true 只在这次真的把循环从空闲叫醒了（之前没有已排的帧）；已有 pending 帧只去重，返回 false。
+     */
+    wake(onFrame: (nowMs: number) => boolean): boolean;
+    /** 取消已排的帧。 */
+    stop(): void;
+    /** dispose 之后 wake 返回 false，迟到的帧不跑；重复调用无作用。 */
+    dispose(): void;
+}
+// 每次排帧、取消时才取全局的 rAF：跟着调用时的环境走，不在循环建成时绑死。
+const globalRaf = (): FrameLoopOptions['raf'] => (typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame : undefined);
+const globalCaf = (): FrameLoopOptions['caf'] => (typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : undefined);
+/**
+ * 不限帧的单帧循环：可视化器自己管 dt、自己决定下一帧还要不要画时用它，帧率跟浏览器 rAF 一样（不像
+ * createFrameClock 按目标帧率限帧）。排帧、去重、stop / dispose 的样板只有这一份。
+ */
+export function createFrameLoop(options: FrameLoopOptions = {}): FrameLoop {
+    const rawOptions: unknown = options;
+    if (rawOptions === null || typeof rawOptions !== 'object') fail('loop.options', 'options', rawOptions, '必须是普通对象', 'createFrameLoop()');
+    let disposed = false;
+    // 句柄非空就是有帧挂着：去重、stop 都只看它。
+    let handle: number | null = null;
+    let onFrame: (nowMs: number) => boolean = () => false;
+    let generation = 0;
+    const schedule = (): boolean => {
+        if (disposed || handle !== null) return false;
+        const raf = options.raf ?? globalRaf();
+        if (!raf) fail('loop.noRaf', 'raf', raf, '必须注入或由浏览器提供 requestAnimationFrame', 'createFrameLoop({ raf: requestAnimationFrame, caf: cancelAnimationFrame })');
+        const gen = generation;
+        // raf 抛错时句柄留空：循环还是空闲的，下次 wake 能重新起。
+        handle = raf(nowMs => tick(nowMs, gen));
+        return true;
+    };
+    const tick = (nowMs: number, gen: number): void => {
+        // stop / dispose 之后才跑到的帧属于已经作废的一轮：不跑，也不重排。
+        if (gen !== generation) return;
+        handle = null;
+        // onFrame 抛错时错误照常冒出去，循环停在这一帧，同手写的 rAF 循环；状态留在空闲，wake 能重新起。
+        const again = onFrame(nowMs);
+        // 帧里卸载或停掉了（都换一代）就不再重排；帧里又 wake 过的，schedule 自己去重。
+        if (!again || gen !== generation) return;
+        schedule();
+    };
+    const stop = (): void => {
+        generation += 1;
+        const caf = options.caf ?? globalCaf();
+        if (handle !== null) caf?.(handle);
+        handle = null;
+    };
+    return {
+        wake(frame) {
+            if (typeof frame !== 'function') fail('loop.frame', 'onFrame', frame, '必须是返回 boolean 的函数', 'loop.wake(() => true)');
+            onFrame = frame;
+            return schedule();
+        },
+        stop,
+        dispose() {
+            if (disposed) return;
+            disposed = true;
+            stop();
         },
     };
 }

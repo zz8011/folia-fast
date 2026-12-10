@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import type { AudioBands, LyricRenderScale, MonetAudioStyle, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
 import { colorWithAlpha } from '../../../utils/colorMix';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 
 // src/components/visualizer/monet/AudioOverlay.tsx
 // Renders the bottom audio rail for Monet with a lightweight canvas loop in player mode and a static placeholder in preview mode.
@@ -177,7 +178,6 @@ const AudioOverlay: React.FC<AudioOverlayProps> = ({
             return;
         }
 
-        let frameId = 0;
         let canvasWidth = 0;
         let canvasHeight = 0;
 
@@ -319,14 +319,16 @@ const AudioOverlay: React.FC<AudioOverlayProps> = ({
             return () => window.removeEventListener('resize', handleResize);
         }
 
-        const loop = () => {
+        // The first frame is drawn now, the rest one per animation frame.
+        const frame = () => {
             draw();
-            frameId = window.requestAnimationFrame(loop);
+            return true;
         };
-
-        loop();
+        const frames = createFrameLoop();
+        frame();
+        frames.wake(frame);
         return () => {
-            window.cancelAnimationFrame(frameId);
+            frames.dispose();
             window.removeEventListener('resize', handleResize);
         };
     }, [audioBands, audioPower, isPreviewMode, mode, renderScale, staticMode, theme]);

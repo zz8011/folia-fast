@@ -112,6 +112,14 @@ describe('Sora background scheduling', () => {
         root = createRoot(host);
     });
 
+    it('schedules nothing for a size notice that arrives after unmount', () => {
+        render(false); tick(100); expect(frames.size).toBe(1);
+        act(() => root.unmount()); act(() => { resize(); resize(); });
+        expect(frames.size).toBe(0);
+        expect(gl.context.drawArrays).toHaveBeenCalledTimes(1);
+        root = createRoot(host);
+    });
+
     it('draws nothing and cleans up the shader when a shader fails to compile', () => {
         vi.spyOn(console, 'error').mockImplementation(() => {});
         gl.state.compileOk = false;

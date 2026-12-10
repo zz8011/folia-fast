@@ -8,6 +8,7 @@ import { resolveThemeFontStack, resolveThemeFontWeight, resolveThemeTranslationF
 import { type VisualizerSharedProps } from '../definition';
 import { useVisualizerRuntime } from '../runtime';
 import { colorWithAlpha, mixColors } from '../../../utils/colorMix';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 import VisualizerShell from '../VisualizerShell';
 import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
 import { adjustCladdaghTimeline } from './claddaghTimeline';
@@ -87,9 +88,7 @@ const VisualizerCladdagh: React.FC<VisualizerSharedProps> = (props) => {
         const lineEl = axisLineRef.current;
         if (!lineEl) return;
 
-        let frameId = 0;
-
-        const updateColors = () => {
+        const updateColors = (): boolean => {
             const bassPower = paused ? 0 : normalizePower(smoothedBass.get());
             const vocalPower = paused ? 0 : normalizePower(smoothedVocal.get());
             const fromColor = theme.primaryColor || '#ffffff';
@@ -144,13 +143,14 @@ const VisualizerCladdagh: React.FC<VisualizerSharedProps> = (props) => {
                 lineEl.style.filter = 'none';
             }
 
-            frameId = requestAnimationFrame(updateColors);
+            return true;
         };
 
-        frameId = requestAnimationFrame(updateColors);
+        const frames = createFrameLoop();
+        frames.wake(updateColors);
 
         return () => {
-            cancelAnimationFrame(frameId);
+            frames.dispose();
         };
     }, [smoothedBass, smoothedVocal, theme.primaryColor, theme.accentColor, theme.secondaryColor, centerNormalTiltDeg, paused, isChorus, claddaghTuning.showAxisLine]);
 

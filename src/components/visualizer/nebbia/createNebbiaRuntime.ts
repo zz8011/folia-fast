@@ -1,5 +1,6 @@
 import type { LyricRenderScale, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 import { loadLucideIcons, resolveLucideIconNames } from '../../../services/lucideIconResolver';
 import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
 import { buildNebbiaLines, collectEmojiIcons, NEBBIA_DEFAULT_DOODLES } from './nebbiaChars';
@@ -80,7 +81,7 @@ export class NebbiaRuntime {
     private paused = false;
     private still = false;
     private W = 0; private H = 0;
-    private raf = 0;
+    private readonly loop = createFrameLoop();
     private buildToken = 0;
     private firstDrawn = false;
     private dead = false;
@@ -180,12 +181,12 @@ export class NebbiaRuntime {
 
     /** 补画一帧（暂停时拖进度）；在跑循环时什么都不做。 */
     requestFrame() {
-        if (!this.raf && !this.dead) this.raf = requestAnimationFrame(this.frame);
+        if (!this.dead) this.loop.wake(this.frame);
     }
 
     destroy() {
         this.dead = true;
-        cancelAnimationFrame(this.raf);
+        this.loop.dispose();
         this.observer?.disconnect();
         document.fonts?.removeEventListener('loadingdone', this.handleFontsLoaded);
         this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
@@ -196,7 +197,7 @@ export class NebbiaRuntime {
 
     private handleContextLost = (event: Event) => {
         event.preventDefault();
-        cancelAnimationFrame(this.raf);
+        this.loop.stop();
         this.dead = true;
         this.input.onFailed();
     };
@@ -300,15 +301,14 @@ export class NebbiaRuntime {
             this.input.onFailed();
             return false;
         }
-        this.raf = requestAnimationFrame(this.frame);
+        this.loop.wake(this.frame);
         return false;
     }
 
-    private frame = () => {
-        this.raf = 0;
-        if (this.dead || this.gl.isContextLost || !this.shadersReady()) return;
+    private frame = (): boolean => {
+        if (this.dead || this.gl.isContextLost || !this.shadersReady()) return false;
         // 宿主还没尺寸（隐藏、0 大小）时不画，也不报首帧；有尺寸后 resize 会补一帧
-        if (!this.W || !this.H) return;
+        if (!this.W || !this.H) return false;
         const now = performance.now() / 1000;
         const frozen = this.paused || this.still;
         const dt = this.clock.tick(now, this.paused);
@@ -342,6 +342,6 @@ export class NebbiaRuntime {
         if (this.snow) this.gl.drawFlakes(...this.snow.flakeInstances(this.mask.ice ?? []), u.glassShift);
         if (this.fireflies) this.gl.drawFireflies(...this.fireflies.step(frozen ? 0 : dt));
         if (!this.firstDrawn) { this.firstDrawn = true; this.input.onFirstFrame(); }
-        if (!this.paused) this.raf = requestAnimationFrame(this.frame);
+        return !this.paused;
     };
 }

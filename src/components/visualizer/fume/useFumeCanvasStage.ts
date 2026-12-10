@@ -10,6 +10,7 @@ import { clamp } from './fumeMath';
 import { createStaticBlockSnapshot, drawFumeLiveBlock, type FumeLiveBlockParams } from './fumeCanvasText';
 import { FumeLiveRaster } from './fumeLiveRaster';
 import { readFumeAudioLevels, type FumeStageDriver, type FumeStageScene } from './fumeStage';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 
 // src/components/visualizer/fume/useFumeCanvasStage.ts
 // Fume's stage: one full-viewport canvas redrawn every frame - background, then every block on screen,
@@ -95,10 +96,10 @@ export const useFumeCanvasStage = (
         context.clearRect(0, 0, width, height);
 
         syncFumeCameraToArticle(cameraState, article);
-        let frameId = 0;
         let lastFrameAt: number | null = null;
 
-        const draw = () => {
+        // The first frame is drawn now, the rest one per animation frame while playing.
+        const draw = (): boolean => {
             const now = performance.now();
             const dt = lastFrameAt === null
                 ? 1 / 60
@@ -140,10 +141,7 @@ export const useFumeCanvasStage = (
                     context.restore();
                 }
 
-                if (!paused) {
-                    frameId = window.requestAnimationFrame(draw);
-                }
-                return;
+                return !paused;
             }
 
             // One-shot detection: once any block starts printing, flip hasPrintedContent
@@ -283,14 +281,14 @@ export const useFumeCanvasStage = (
             liveRaster.sweep(now);
             releaseSnapshots(staticBlockSnapshotCacheRef.current, now);
 
-            if (!paused) {
-                frameId = window.requestAnimationFrame(draw);
-            }
+            return !paused;
         };
 
+        const frames = createFrameLoop();
         draw();
+        frames.wake(draw);
         return () => {
-            window.cancelAnimationFrame(frameId);
+            frames.dispose();
             lastFrameAt = null;
         };
     }, [article, canvasRef, driver, paused, renderScale, scene, theme]);
