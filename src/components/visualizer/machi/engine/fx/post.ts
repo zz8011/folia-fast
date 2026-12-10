@@ -3,7 +3,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { FXAAPass } from 'three/examples/jsm/postprocessing/FXAAPass.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import type { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
-import { compileInto } from '../programWarmup';
+import { compileInto } from '../../../../scenes/kit/threeStage';
 import type { MachiRenderQuality } from '../quality';
 import { MachiBloomPass } from './bloomPass';
 import { MachiLensPass, type MachiLensSettings } from './lensPass';
@@ -153,7 +153,7 @@ export class MachiPost {
     }
 
     /**
-     * 预编后处理的着色器（programWarmup.ts）：每道 pass 的材质按它画进的目标编，中间的都画进合成器的 HDR 缓冲，
+     * 预编后处理的着色器（threeStage.ts）：每道 pass 的材质按它画进的目标编，中间的都画进合成器的 HDR 缓冲，
      * 最后一道开着的（SMAA、FXAA 或镜头）上屏。bloom、光条也编：它们随夜色开关，开的那一刻不该卡。没选的抗锯齿不编。
      */
     compile() {

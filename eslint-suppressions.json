@@ -5493,7 +5493,7 @@
   },
   "src/components/visualizer/machi/createMachiRuntime.ts": {
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 12
+      "count": 11
     }
   },
   "src/components/visualizer/machi/engine/actors/nobori.ts": {
@@ -5672,11 +5672,6 @@
     },
     "@typescript-eslint/no-unnecessary-type-assertion": {
       "count": 3
-    }
-  },
-  "src/components/visualizer/machi/engine/programWarmup.ts": {
-    "@typescript-eslint/consistent-type-imports": {
-      "count": 1
     }
   },
   "src/components/visualizer/machi/engine/quality.ts": {

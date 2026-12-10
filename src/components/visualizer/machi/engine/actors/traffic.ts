@@ -8,7 +8,7 @@ import { resolveMachiCar, type MachiLane } from './schedules';
 // src/components/visualizer/machi/engine/actors/traffic.ts
 // 偶尔开过的车：一辆轻型车（有时是出租车，车顶亮着灯），按 schedules 的窗口挑车道、颜色；车道和路面高度由场景给。
 // 车身、车灯都带底座边缘的裁切面，所以车是从底座边缘“开出来”的，不会悬在底座外面。裁切写在车自己的着色器里（clipToBase），
-// 不用 three 的 clippingPlanes：那个的程序变体取决于画的时候渲染器的裁切状态，起步预编（programWarmup.ts）编不到，
+// 不用 three 的 clippingPlanes：那个的程序变体取决于画的时候渲染器的裁切状态，起步预编（threeStage.ts）编不到，
 // 第一辆车开进画面时会在帧里同步编译。前灯在湿路面上照出一块会移动的光斑，
 // 前灯和尾灯进倒影图层，水洼里映得出来。脚下一块软阴影代替投影（阴影图不为它重画）。
 

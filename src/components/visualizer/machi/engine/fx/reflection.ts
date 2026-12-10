@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { compileInto } from '../programWarmup';
+import { compileInto } from '../../../../scenes/kit/threeStage';
 
 // src/components/visualizer/machi/engine/fx/reflection.ts
 // 水洼里的倒影：把正交镜头按地面（y = planeY）镜像，只渲染 REFLECT 图层上的亮东西（招牌、灯箱、天花灯、
@@ -45,7 +45,7 @@ export class MachiReflection {
     }
 
     /**
-     * 预编倒影那一遍的着色器（programWarmup.ts）：只编镜像镜头看得到的 REFLECT 图层，灯也只取这一层的
+     * 预编倒影那一遍的着色器（threeStage.ts）：只编镜像镜头看得到的 REFLECT 图层，灯也只取这一层的
      * （所以是另一套变体），雾和天空像真正画时一样先摘掉。
      */
     compile(renderer: THREE.WebGLRenderer, scene: THREE.Scene) {
