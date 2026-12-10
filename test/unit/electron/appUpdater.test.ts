@@ -553,7 +553,14 @@ describe('main.cjs wiring', () => {
         expect(mainCjs).toContain('appUpdater.setup();');
         expect(mainCjs).toContain('await obsBrowserSource.startIfNeeded();');
         expect(mainCjs).toContain('appUpdater.scheduleStartupCheck();');
-        expect(mainCjs).toContain('return obsBrowserSource.setEnabled(enabled);');
+        // set-enabled 随播放桥接搬到了 electron/playbackBridgeIpc.cjs（Wave 4G）：main.cjs 把 obsBrowserSource
+        // 交给那边的宿主，处理函数回到的还是同一个开关。
+        expect(mainCjs).toContain('const playbackBridgeHost = createPlaybackBridgeHost({');
+        expect(mainCjs).toContain('  obsBrowserSource,\n  lyricApi,\n  discordPresence,\n  voiceInputPauseMonitor,\n  stageApi,\n  buildPlaybackSyncBridgeStatus,\n});\nplaybackBridgeHost.registerIpc();');
+        const setEnabled = readFileSync(path.join(rootDir, 'electron/playbackBridgeIpc.cjs'), 'utf8')
+            .match(/ipcMain\.handle\('obs-browser-source-set-enabled',[\s\S]*?\n {8}\}\);/)?.[0] ?? '';
+        expect(setEnabled).toContain('if (!isTrustedMainWindowContents(event.sender)) {');
+        expect(setEnabled).toContain('return obsBrowserSource.setEnabled(enabled);');
         expect(mainCjs).toContain('return appUpdater.getStatus();');
         expect(mainCjs).toContain('if (!appUpdater.isReadyToInstall()) {');
         expect(mainCjs).toContain('return appUpdater.quitAndInstall();');
