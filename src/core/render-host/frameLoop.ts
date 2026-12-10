@@ -194,8 +194,8 @@ export interface FrameLoop {
     dispose(): void;
 }
 // 每次排帧、取消时才取全局的 rAF：跟着调用时的环境走，不在循环建成时绑死。
-const globalRaf = (): FrameLoopOptions['raf'] => (typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame : undefined);
-const globalCaf = (): FrameLoopOptions['caf'] => (typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : undefined);
+const globalRaf = (): FrameLoopOptions['raf'] => (typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame.bind(globalThis) : undefined);
+const globalCaf = (): FrameLoopOptions['caf'] => (typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame.bind(globalThis) : undefined);
 /**
  * 不限帧的单帧循环：可视化器自己管 dt、自己决定下一帧还要不要画时用它，帧率跟浏览器 rAF 一样（不像
  * createFrameClock 按目标帧率限帧）。排帧、去重、stop / dispose 的样板只有这一份。
@@ -229,9 +229,10 @@ export function createFrameLoop(options: FrameLoopOptions = {}): FrameLoop {
     };
     const stop = (): void => {
         generation += 1;
-        const caf = options.caf ?? globalCaf();
-        if (handle !== null) caf?.(handle);
+        // 先清句柄再取消：自定义的 caf 抛错时循环也得回到空闲，不然之后的 wake 全被当成「已有帧」去重掉。
+        const pending = handle;
         handle = null;
+        if (pending !== null) (options.caf ?? globalCaf())?.(pending);
     };
     return {
         wake(frame) {

@@ -814,7 +814,7 @@ describe('Tracer Bullet 与量级守卫', () => {
         backend.dispose();
     });
 
-    it('生产文件零三方依赖且总量 <= 1121 LOC', () => {
+    it('生产文件零三方依赖且总量 <= 1122 LOC', () => {
         const dir = new URL('../../../../src/core/render-host/', import.meta.url);
         const files = readdirSync(dir).filter((name) => name.endsWith('.ts'));
         expect(files.sort()).toEqual(['backend.ts', 'caps.ts', 'frameLoop.ts', 'index.ts', 'machiEffect.ts', 'registry.ts']);
@@ -826,7 +826,7 @@ describe('Tracer Bullet 与量级守卫', () => {
             expect(source).not.toMatch(/require\(\s*['"](?:three|pixi\.js|twgl\.js|react|zustand)/);
         }
         console.log(`[render-host] production LOC: ${loc}`);
-        expect(loc).toBeLessThanOrEqual(1121);
+        expect(loc).toBeLessThanOrEqual(1122);
         expect(fileURLToPath(dir)).toContain('src/core/render-host');
     });
 });
