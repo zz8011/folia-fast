@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createMiniXmlDomParser } from '../../../../src/core/data/miniXmlDom.ts';
 import { FoliaContractError } from '../../../../src/core/kernel/index.ts';
 
@@ -124,6 +126,18 @@ describe('miniXmlDom', () => {
         const manifest = readFileSync(new URL('../../../../package.json', import.meta.url), 'utf8');
         expect(parserSource).not.toContain('@xmldom/xmldom');
         expect(manifest).not.toContain('@xmldom/xmldom');
+    });
+
+    it('never imports axios or @xmldom/xmldom anywhere in first-party runtime code (src/, electron/, shared/)', () => {
+        const blackBox = /(?:\bfrom\s+|\brequire\s*\(\s*|\bimport\s*\(\s*)['"](?:axios|@xmldom\/xmldom)['"]/;
+        const root = fileURLToPath(new URL('../../../../', import.meta.url));
+        for (const dir of ['src', 'electron', 'shared']) {
+            const files = readdirSync(path.join(root, dir), { recursive: true, encoding: 'utf8' }).filter((entry) => /\.(?:ts|tsx|cjs|mjs|js)$/.test(entry));
+            expect(files.length).toBeGreaterThan(0);
+            for (const file of files) {
+                expect(readFileSync(path.join(root, dir, file), 'utf8'), `${dir}/${file}`).not.toMatch(blackBox);
+            }
+        }
     });
 });
 

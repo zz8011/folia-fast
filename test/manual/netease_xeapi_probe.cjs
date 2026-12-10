@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-const axios = require('axios');
 const dns = require('dns').promises;
 const https = require('https');
 const net = require('net');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const encrypt = require('../../node_modules/@neteasecloudmusicapienhanced/api/util/crypto');
 
 // 当前文件用于诊断网易云 xeapi key 接口在不同网络路径下的响应差异。
@@ -13,6 +13,11 @@ const COMPARE_HOST = 'interface3.music.163.com';
 const XEAPI_KEY_PATH = '/api/gorilla/anti/crawler/security/key/get';
 const NETEASE_USER_AGENT =
   'NeteaseMusic/9.1.65.240927161425(9001065);Dalvik/2.1.0 (Linux; U; Android 14; 23013RK75C Build/UKQ1.230804.001)';
+// 探测比的是不同网络路径的响应，请求头变了就没有可比性：这两个头沿用换掉 axios 之前它默认带上的值。
+const DEFAULT_HEADERS = {
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Encoding': 'gzip, compress, deflate, br',
+};
 
 function parseArgs(argv) {
   const options = {
@@ -118,21 +123,65 @@ function printResult(result) {
   console.log(`       error=${JSON.stringify(result.error)}`);
 }
 
+/** 像 axios 那样先解压再读 JSON：读不出 JSON 的原样当字符串交回，空体就是空串。 */
+function decodeBody(response, body) {
+  const unzippers = {
+    gzip: zlib.unzipSync,
+    'x-gzip': zlib.unzipSync,
+    compress: zlib.unzipSync,
+    'x-compress': zlib.unzipSync,
+    deflate: zlib.unzipSync,
+    br: zlib.brotliDecompressSync,
+  };
+  const unzip = unzippers[String(response.headers['content-encoding'] || '').toLowerCase()];
+  // HEAD、204 这些没有体，上游却可能还标着压缩：空体不解压，硬解会抛 Z_BUF_ERROR。
+  const text = (unzip && body.length > 0 ? unzip(body) : body).toString('utf8');
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * 一次探测请求：状态码一律交回，不跟重定向、不走代理，从发出到收完受 timeoutMs 总时限约束
+ * （对应换掉 axios 之前的 validateStatus: () => true / maxRedirects: 0 / proxy: false / timeout）。
+ * transport 只给单测换成 http.request，默认走 https。
+ */
+function requestOnce({ transport = https.request, method, url, headers, body, agent, timeoutMs }) {
+  const sent = { ...DEFAULT_HEADERS, ...headers };
+  if (body !== undefined) sent['Content-Length'] = Buffer.byteLength(body);
+  return new Promise((resolve, reject) => {
+    const request = transport(url, { method, headers: sent, agent, signal: AbortSignal.timeout(timeoutMs) }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => {
+        // 解压、解读在事件回调里抛错不会让 promise 落定：接住再 reject，不然这一次探测会一直挂着。
+        try {
+          resolve({ status: response.statusCode, data: decodeBody(response, Buffer.concat(chunks)) });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
 async function runCase({ label, host, method, path = '/', data, headers, ip, timeoutMs }) {
   const start = Date.now();
   const agent = ip ? createPinnedAgent(host, ip, timeoutMs) : undefined;
 
   try {
-    const response = await axios({
+    const response = await requestOnce({
       method,
       url: `https://${host}${path}`,
-      data,
       headers,
-      httpsAgent: agent,
-      timeout: timeoutMs,
-      proxy: false,
-      validateStatus: () => true,
-      maxRedirects: 0,
+      body: data,
+      agent,
+      timeoutMs,
     });
 
     return {
@@ -263,11 +312,15 @@ async function main() {
   }
 }
 
-main()
-  .then(() => {
-    process.exit(0);
-  })
-  .catch((error) => {
-    console.error('[fatal]', error);
-    process.exit(1);
-  });
+module.exports = { requestOnce };
+
+if (require.main === module) {
+  main()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch((error) => {
+      console.error('[fatal]', error);
+      process.exit(1);
+    });
+}
