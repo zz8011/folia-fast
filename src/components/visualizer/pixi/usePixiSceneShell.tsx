@@ -117,8 +117,8 @@ export const usePixiSceneShell = <TRuntime extends PixiSceneRuntimeSurface<TTuni
     const hostRef = useRef<HTMLDivElement>(null);
     const [runtimeFailed, setRuntimeFailed] = useState(false);
 
-    // 分辨率与抗锯齿（#929）：全局挡位叠上本样式的覆盖。预览（样式架小图、主题乐园）保持原来的密度、不开 MSAA。
-    // 抗锯齿原来写死关着，「自动」就是关。
+    // 分辨率与抗锯齿：全局挡位叠上本样式的覆盖。预览（样式架小图、主题乐园）不跟这两个设置：密度固定 1 倍、不开 MSAA。
+    // 抗锯齿「自动」就是关。
     const renderQuality = useLyricRenderQuality(tuning.render);
     const renderScale = isPreviewMode ? 1 : renderQuality.scale;
     const antialias = isPreviewMode ? false : resolveLyricAntialias(renderQuality.antialias, false);

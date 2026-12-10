@@ -66,17 +66,23 @@ export const createPixiStageApp = async (
     } as const;
     const context = await makePixiContext(pixi, contextOptions, options.signal);
     const app = new pixi.Application();
-    await app.init({
-        width: hostWidth(options.host),
-        height: hostHeight(options.host),
-        ...contextOptions,
-        ...context,
-        autoDensity: true,
-        resolution: resolveResolution(window.devicePixelRatio, options.renderScale),
-        autoStart: false,
-        sharedTicker: false,
-        preference: 'webgl',
-    });
+    try {
+        await app.init({
+            width: hostWidth(options.host),
+            height: hostHeight(options.host),
+            ...contextOptions,
+            ...context,
+            autoDensity: true,
+            resolution: resolveResolution(window.devicePixelRatio, options.renderScale),
+            autoStart: false,
+            sharedTicker: false,
+            preference: 'webgl',
+        });
+    } catch (err) {
+        // 上下文是上面先建好再交给 Pixi 的：Pixi 没接住就没人替它放，要等 GC 才还。显式丢掉，显卡那边的资源当场还回去。
+        context.context?.getExtension('WEBGL_lose_context')?.loseContext();
+        throw err;
+    }
     const webgl: number = pixi.RendererType.WEBGL;
     if (app.renderer.type !== webgl) {
         app.destroy({ removeView: true });
@@ -160,28 +166,35 @@ export abstract class PixiSceneRuntime<
 
     /** 图层都挂好之后：分几步画出第一帧，画布才放上页面；中途取消就销毁并抛 AbortError。 */
     protected async ready(): Promise<this> {
-        if (this.options.signal?.aborted) throw this.cancelled();
-        await this.install();
-        if (this.options.signal?.aborted) throw this.cancelled();
+        try {
+            if (this.options.signal?.aborted) throw this.cancelled();
+            await this.install();
+            if (this.destroyed || this.options.signal?.aborted) throw this.cancelled();
+        } catch (err) {
+            // 装到一半的运行时没有人接手：不管是不再要它（AbortError）还是第一帧自己出的错，都由这里收干净再抛出去。
+            this.destroy();
+            throw err;
+        }
         return this;
     }
 
+    /** 取消这一回创建：宿主认得 AbortError，不当作运行时建不出来。 */
     private cancelled() {
-        this.destroy();
         return new DOMException(`${this.label} runtime creation was cancelled`, 'AbortError');
     }
 
     /**
      * 第一帧分几步做，步与步之间页面照常跑：建上下文后另起一个任务建第一个场景，它的着色器程序在页面照常跑时
      * 链接（linkPixiPrograms），之后画布才放上页面、画出来。中途取消就提前返回。
+     * 等待期间运行时已经被销毁（不等信号就直接 destroy 的调用方）同样停手：再往下就会把销毁过的画布放回页面。
      */
     private async install() {
         await new Promise((resolve) => { window.setTimeout(resolve); });
-        if (this.options.signal?.aborted) return;
+        if (this.interrupted()) return;
         this.resizeToHost(true);
         this.renderFrame();
         await linkPixiPrograms(this.pixi, this.app.renderer, this.app.stage, this.label, this.options.signal);
-        if (this.options.signal?.aborted) return;
+        if (this.interrupted()) return;
         this.options.host.appendChild(this.app.canvas);
         this.app.canvas.style.cssText = 'width:100%;height:100%;display:block';
         this.app.ticker.add(this.renderFrame);
@@ -192,6 +205,11 @@ export abstract class PixiSceneRuntime<
         this.resizeObserver.observe(this.options.host);
         this.app.renderer.render(this.app.stage);
         if (!this.options.paused) this.app.start();
+    }
+
+    /** 等待期间运行时可能已经被销毁，或者这一回创建已经被取消。 */
+    private interrupted() {
+        return this.destroyed || this.options.signal?.aborted === true;
     }
 
     /** 尺寸没变返回 false。渲染器立刻跟上，场景（按分辨率画的东西烘焙在里面）防抖重建。 */

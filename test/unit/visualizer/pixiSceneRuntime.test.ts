@@ -252,9 +252,9 @@ afterEach(() => {
 });
 
 describe('createPixiStageApp', () => {
-    const makeModule = (rendererType: number) => {
+    const makeModule = (rendererType: number, initImpl: () => Promise<void> = async () => undefined) => {
         const webgl = 1;
-        const init = vi.fn(async () => undefined);
+        const init = vi.fn(initImpl);
         const destroy = vi.fn();
         return {
             init,
@@ -306,6 +306,35 @@ describe('createPixiStageApp', () => {
             createPixiStageApp('Probe', { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false }, () => 1),
         ).rejects.toThrow('Probe requires WebGL');
         expect(destroy).toHaveBeenCalledWith({ removeView: true });
+    });
+
+    it('Pixi 接不住先建好的上下文（app.init 抛错）：显式丢掉这份 WebGL 上下文，再把错原样抛出去', async () => {
+        const { module } = makeModule(1, async () => {
+            throw new Error('init failed');
+        });
+        stubs.loadPixi.mockResolvedValue(module);
+        const loseContext = vi.fn();
+        const getExtension = vi.fn(() => ({ loseContext }));
+        stubs.makeContext.mockResolvedValue({ canvas: 'made-canvas', context: { getExtension } });
+
+        await expect(
+            createPixiStageApp('Probe', { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false }, () => 1),
+        ).rejects.toThrow('init failed');
+
+        expect(getExtension).toHaveBeenCalledWith('WEBGL_lose_context');
+        expect(loseContext).toHaveBeenCalledTimes(1);
+    });
+
+    it('上下文是 Pixi 自己建的（这里没交出上下文）而 app.init 抛错：没有要丢的，只把错抛出去', async () => {
+        const { module } = makeModule(1, async () => {
+            throw new Error('init failed');
+        });
+        stubs.loadPixi.mockResolvedValue(module);
+        stubs.makeContext.mockResolvedValue({});
+
+        await expect(
+            createPixiStageApp('Probe', { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false }, () => 1),
+        ).rejects.toThrow('init failed');
     });
 });
 
@@ -385,6 +414,31 @@ describe('PixiSceneRuntime 的第一帧', () => {
         await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
         expect(fake.canvas.isConnected).toBe(false);
         expect(fake.ticker.add).not.toHaveBeenCalled();
+    });
+
+    it('等第一拍的时候运行时已经被销毁（没有经信号）：不再往下装，以 AbortError 拒绝', async () => {
+        const { runtime, fake } = makeRuntime();
+        const pending = runtime.start();
+
+        runtime.destroy();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+
+        expect(runtime.frames).toBe(0);
+        expect(stubs.link).not.toHaveBeenCalled();
+        expect(fake.canvas.isConnected).toBe(false);
+        expect(observers).toHaveLength(0);
+    });
+
+    it('第一帧那几步自己出了错：运行时照样收干净，画布不放上页面，再把错抛出去', async () => {
+        const { runtime, fake } = makeRuntime();
+        stubs.link.mockRejectedValue(new Error('link failed'));
+
+        await expect(runtime.start()).rejects.toThrow('link failed');
+
+        expect(fake.canvas.isConnected).toBe(false);
+        expect(fake.ticker.add).not.toHaveBeenCalled();
+        expect(observers).toHaveLength(0);
+        expect(trace).toEqual(['resized', 'app.stop', 'ticker.remove', 'release', 'app.destroy']);
     });
 });
 
