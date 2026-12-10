@@ -1,0 +1,234 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/scenes/threeStage.test.ts
+// createThreeRendererHost / createThreeStage 的接线单测：渲染器参数透传、单一 rAF 循环、contextLost 与 dispose 清理。
+
+type FakeRendererParams = {
+    alpha: boolean;
+    antialias: boolean;
+    powerPreference: string;
+    stencil: boolean;
+};
+
+interface FakeRenderer {
+    domElement: HTMLCanvasElement;
+    params: FakeRendererParams;
+    setPixelRatio: ReturnType<typeof vi.fn>;
+    setSize: ReturnType<typeof vi.fn>;
+    setClearColor: ReturnType<typeof vi.fn>;
+    dispose: ReturnType<typeof vi.fn>;
+    forceContextLoss: ReturnType<typeof vi.fn>;
+    render: ReturnType<typeof vi.fn>;
+    debug: { checkShaderErrors: boolean };
+    info: { autoReset: boolean };
+    shadowMap: { type: number; autoUpdate: boolean; enabled: boolean };
+    outputColorSpace: string;
+    toneMapping: number;
+    toneMappingExposure: number;
+}
+
+const madeRenderers: FakeRenderer[] = [];
+
+vi.mock('three', () => {
+    const makeRenderer = (params: FakeRendererParams): FakeRenderer => {
+        const renderer: FakeRenderer = {
+            domElement: document.createElement('canvas'),
+            params,
+            setPixelRatio: vi.fn(),
+            setSize: vi.fn(),
+            setClearColor: vi.fn(),
+            dispose: vi.fn(),
+            forceContextLoss: vi.fn(),
+            render: vi.fn(),
+            debug: { checkShaderErrors: true },
+            info: { autoReset: true },
+            shadowMap: { type: 0, autoUpdate: true, enabled: false },
+            outputColorSpace: '',
+            toneMapping: 0,
+            toneMappingExposure: 1,
+        };
+        madeRenderers.push(renderer);
+        return renderer;
+    };
+    return {
+        WebGLRenderer: vi.fn(function (params: FakeRendererParams) { return makeRenderer(params); }),
+        PerspectiveCamera: vi.fn(function () {
+            return {
+                aspect: 1,
+                near: 0.05,
+                updateProjectionMatrix: vi.fn(),
+                updateMatrixWorld: vi.fn(),
+                matrixWorldInverse: { copy: vi.fn() },
+                projectionMatrix: {},
+            };
+        }),
+        Color: vi.fn(function () { return {}; }),
+        Vector3: vi.fn(function () { return { set: vi.fn(), applyMatrix4: vi.fn(), copy: vi.fn() }; }),
+        Vector4: vi.fn(function () { return { set: vi.fn(), applyMatrix4: vi.fn() }; }),
+        SRGBColorSpace: 'srgb',
+        NeutralToneMapping: 7,
+        PCFShadowMap: 1,
+    };
+});
+
+import * as THREE from 'three';
+import { createThreeRendererHost, createThreeStage } from '../../../src/components/scenes/kit/threeStage';
+
+class FakeResizeObserver {
+    static instances: FakeResizeObserver[] = [];
+    callback: (entries: { contentRect: { width: number; height: number } }[]) => void;
+    observed: Element | null = null;
+    disconnected = false;
+    constructor(callback: FakeResizeObserver['callback']) {
+        this.callback = callback;
+        FakeResizeObserver.instances.push(this);
+    }
+    observe(target: Element) {
+        this.observed = target;
+    }
+    disconnect() {
+        this.disconnected = true;
+    }
+    fire(width: number, height: number) {
+        this.callback([{ contentRect: { width, height } }]);
+    }
+}
+
+const lastRenderer = (): FakeRenderer => madeRenderers[madeRenderers.length - 1];
+
+describe('createThreeRendererHost', () => {
+    beforeEach(() => {
+        madeRenderers.length = 0;
+        FakeResizeObserver.instances.length = 0;
+        vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+        vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+        vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    });
+
+    it('把町景所需的渲染器参数原样透传给 three（machi 预设）', () => {
+        const host = createThreeRendererHost(document.createElement('div'), {
+            alpha: true,
+            antialias: false,
+            stencil: false,
+            toneMapping: THREE.NeutralToneMapping,
+            toneMappingExposure: 1.0,
+            outputColorSpace: THREE.SRGBColorSpace,
+            shadowMapType: THREE.PCFShadowMap,
+            shadowMapAutoUpdate: false,
+            infoAutoReset: false,
+            checkShaderErrors: false,
+            pixelRatio: 2,
+        });
+        const renderer = lastRenderer();
+        expect(renderer.params).toEqual({ alpha: true, antialias: false, powerPreference: 'high-performance', stencil: false });
+        expect(renderer.shadowMap.type).toBe(THREE.PCFShadowMap);
+        expect(renderer.shadowMap.autoUpdate).toBe(false);
+        expect(renderer.info.autoReset).toBe(false);
+        expect(renderer.debug.checkShaderErrors).toBe(false);
+        expect(renderer.outputColorSpace).toBe(THREE.SRGBColorSpace);
+        expect(renderer.toneMapping).toBe(THREE.NeutralToneMapping);
+        expect(renderer.setPixelRatio).toHaveBeenCalledWith(2);
+        expect(host.canvas).toBe(renderer.domElement);
+        host.dispose();
+    });
+
+    it('未给选项时用 threeStage 的向后兼容默认值', () => {
+        createThreeRendererHost(document.createElement('div'), { alpha: false });
+        const renderer = lastRenderer();
+        expect(renderer.params.antialias).toBe(true);
+        expect(renderer.params.stencil).toBe(false);
+        expect(renderer.params.powerPreference).toBe('high-performance');
+    });
+
+    it('单一 rAF 循环：wake 排一帧，stop 取消，onFrame 返回 true 续排、false 停住', () => {
+        const raf = vi.mocked(globalThis.requestAnimationFrame);
+        const caf = vi.mocked(globalThis.cancelAnimationFrame);
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
+        const onFrame = vi.fn((now: number) => now < 2);
+        host.wake(onFrame);
+        expect(raf).toHaveBeenCalledTimes(1);
+        // stop 取消已排的那一帧。
+        host.stop();
+        expect(caf).toHaveBeenCalledTimes(1);
+        // 重新 wake，帧内返回 true 续排下一帧。
+        raf.mockClear();
+        host.wake(onFrame);
+        const tick = raf.mock.calls[0][0] as (now: number) => void;
+        tick(1);
+        expect(onFrame).toHaveBeenCalledWith(1);
+        expect(raf).toHaveBeenCalledTimes(2);
+        // onFrame 返回 false 时停住，不再排帧。
+        tick(2);
+        expect(onFrame).toHaveBeenCalledWith(2);
+        expect(raf).toHaveBeenCalledTimes(2);
+        host.dispose();
+    });
+
+    it('contextLost：阻止默认、停掉循环、回调外面重建', () => {
+        const caf = vi.mocked(globalThis.cancelAnimationFrame);
+        const onContextLost = vi.fn();
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true, onContextLost });
+        host.wake(() => true);
+        const event = new Event('webglcontextlost', { cancelable: true });
+        const prevented = vi.fn();
+        Object.defineProperty(event, 'preventDefault', { value: prevented });
+        host.canvas.dispatchEvent(event);
+        expect(prevented).toHaveBeenCalledTimes(1);
+        expect(onContextLost).toHaveBeenCalledTimes(1);
+        expect(caf).toHaveBeenCalled();
+        host.dispose();
+    });
+
+    it('resize：观察容器并回调新尺寸、按新尺寸 setSize', () => {
+        const onResize = vi.fn();
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true, onResize });
+        const observer = FakeResizeObserver.instances[0];
+        observer.fire(320, 200);
+        expect(onResize).toHaveBeenCalledWith(320, 200);
+        expect(lastRenderer().setSize).toHaveBeenCalledWith(320, 200, false);
+        host.dispose();
+    });
+
+    it('dispose：停循环、断开观察、交还上下文、摘画布', () => {
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
+        const renderer = lastRenderer();
+        const removeSpy = vi.spyOn(renderer.domElement, 'remove');
+        host.dispose();
+        expect(FakeResizeObserver.instances[0].disconnected).toBe(true);
+        expect(renderer.dispose).toHaveBeenCalledTimes(1);
+        expect(renderer.forceContextLoss).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('createThreeStage', () => {
+    beforeEach(() => {
+        madeRenderers.length = 0;
+        FakeResizeObserver.instances.length = 0;
+        vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+        vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+        vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    });
+
+    it('保持既有 scenes 调用方的默认行为（透明、开抗锯齿、按画质 DPR）', () => {
+        const container = document.createElement('div');
+        Object.defineProperty(container, 'clientWidth', { value: 640 });
+        Object.defineProperty(container, 'clientHeight', { value: 360 });
+        const ctx = {
+            container,
+            quality: { get: vi.fn(() => 1.5), onChange: vi.fn(() => () => {}) },
+        };
+        const stage = createThreeStage(ctx as never, {});
+        const renderer = lastRenderer();
+        expect(renderer.params.alpha).toBe(true);
+        expect(renderer.params.antialias).toBe(true);
+        expect(renderer.setClearColor).toHaveBeenCalledWith(0x000000, 0);
+        expect(renderer.setPixelRatio).toHaveBeenCalledWith(1.5);
+        expect(stage.render).toBeTypeOf('function');
+        expect(stage.project).toBeTypeOf('function');
+        expect(stage.dispose).toBeTypeOf('function');
+        stage.dispose();
+        expect(renderer.forceContextLoss).toHaveBeenCalledTimes(1);
+    });
+});

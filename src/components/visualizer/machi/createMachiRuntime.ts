@@ -55,7 +55,7 @@ import { MachiPost, type MachiAtmosphereFrame } from './engine/fx/post';
 import { resolveMachiLens } from './engine/lens';
 import { createMachiDegradeState, resolveMachiRenderQuality, stepMachiDegrade, type MachiRenderQuality } from './engine/quality';
 import { MachiReflection } from './engine/fx/reflection';
-import { compileInto, reportBrokenPrograms, waitForPrograms, yieldToMain } from './engine/programWarmup';
+import { compileInto, createThreeRendererHost, reportBrokenPrograms, waitForPrograms, yieldToMain, type ThreeRendererHost } from '../../scenes/kit/threeStage';
 import { MachiWeather } from './engine/fx/weather';
 import { MachiColorBlend, MachiMaterials } from './engine/materials';
 import { resolveMachiPalette } from './engine/palette';
@@ -76,7 +76,7 @@ import type { MachiCameraView, MachiQuality, MachiSceneId, MachiTuning } from '.
 // 引擎管渲染器、镜头、天光、天气、湿地面、倒影、后处理、时钟、编排（牌面、副歌、闪烁、闪电、音频）和环境（时间与天气：
 // 设置 → 目标，按真实时间渐变过去，天空、天光、人造光、雨雪、路面干湿、积雪、bloom 都跟着它）；场景（scenes/）
 // 管自己的几何、灯、招牌和会动的东西。换场景只拆旧场景、建新场景，上下文和后处理留着。
-// 自己的 requestAnimationFrame 循环：暂停时只在镜头还在动、颜色还在插值、或外面要求补一帧时出帧，其余时间不跑。
+// 单一 requestAnimationFrame 循环（shared threeStage.ts 宿主）：暂停时只在镜头还在动、颜色还在插值、或外面要求补一帧时出帧，其余时间不跑。
 // 每帧的时间只从 currentTime（歌词）和 MachiClock（氛围）读，不进 React。
 // 智能动感模式（engine/beatFx.ts）：每帧按节拍表与鼓点算出霓虹、涟漪、闪拍的量，涟漪交给地面，其余随场景帧交给场景。
 // 没开智能动感模式、开着「模拟节拍」（tuning.simulatedBeat）时，霓虹随拍和大屏闪拍按固定节拍走（MACHI_BEAT.steady），没有涟漪。
@@ -183,6 +183,7 @@ declare global {
 
 export class MachiRuntime {
     private readonly renderer: THREE.WebGLRenderer;
+    private readonly host: ThreeRendererHost;
     private readonly scene = new THREE.Scene();
     private readonly camera = new MachiCamera();
     private readonly clock = new MachiClock();
@@ -255,8 +256,6 @@ export class MachiRuntime {
         glowColorB: new THREE.Color(),
         wind: new THREE.Vector2(),
     };
-    private readonly resizeObserver: ResizeObserver;
-    private raf = 0;
     private disposed = false;
     private paused: boolean;
     private staticMode: boolean;
@@ -276,7 +275,7 @@ export class MachiRuntime {
 
     /**
      * 建运行时：引擎、场景、着色器分几段做，中间让出主线程；着色器交给 GPU 在后台编，编好再画第一帧
-     * （programWarmup.ts）。换样式的过渡等第一帧（firstFrame.ts），等的这段时间页面上别的动画照常走。
+     * （threeStage.ts）。换样式的过渡等第一帧（firstFrame.ts），等的这段时间页面上别的动画照常走。
      */
     static async create(options: MachiRuntimeOptions) {
         throwIfAborted(options.signal);
@@ -309,27 +308,29 @@ export class MachiRuntime {
         this.pixelRatio = this.renderQuality.pixelRatio;
 
         // 抗锯齿交给后处理（场景目标的 MSAA、最后的 FXAA / SMAA、超采样），画布本身不开。透明模式下画布带 alpha（预乘）。
-        this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: options.transparent, powerPreference: 'high-performance', stencil: false });
-        this.renderer.setPixelRatio(this.pixelRatio);
-        this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-        this.renderer.toneMapping = THREE.NeutralToneMapping;
-        this.renderer.toneMappingExposure = 1.0;
+        // 渲染器与它自己的单一 rAF 循环、尺寸观察、上下文丢失、释放都收敛到共享的 threeStage 宿主（消灭独立 WebGLRenderer）。
+        this.host = createThreeRendererHost(options.host, {
+            alpha: options.transparent,
+            antialias: false,
+            stencil: false,
+            toneMapping: THREE.NeutralToneMapping,
+            toneMappingExposure: 1.0,
+            outputColorSpace: THREE.SRGBColorSpace,
+            shadowMapType: THREE.PCFShadowMap,
+            shadowMapAutoUpdate: false,
+            infoAutoReset: false,
+            checkShaderErrors: import.meta.env.DEV,
+            pixelRatio: this.pixelRatio,
+            onContextLost: () => {
+                console.warn('[Machi] WebGL context lost, rebuilding the runtime');
+                this.options.onContextLost();
+            },
+            onResize: this.onResize,
+        });
+        this.renderer = this.host.renderer;
         this.renderer.shadowMap.enabled = true;
-        this.renderer.shadowMap.type = THREE.PCFShadowMap;
-        this.renderer.shadowMap.autoUpdate = false;
-        this.renderer.info.autoReset = false;
-        // 着色器出错的检查：开发时用 three 自己的（逐个取日志，慢）；生产构建编好后只查链接状态（reportBrokenPrograms）。
-        this.renderer.debug.checkShaderErrors = import.meta.env.DEV;
-        const canvas = this.renderer.domElement;
-        canvas.style.position = 'absolute';
-        canvas.style.inset = '0';
-        canvas.style.width = '100%';
-        canvas.style.height = '100%';
-        canvas.style.display = 'block';
         // 第一帧画好之前不露出来（起步分几段做，没画过的画布是一块黑）。
-        canvas.style.visibility = 'hidden';
-        canvas.addEventListener('webglcontextlost', this.onContextLost);
-        options.host.appendChild(canvas);
+        this.renderer.domElement.style.visibility = 'hidden';
 
         const sceneId = resolveMachiSceneId(options.tuning, options.song.seed);
         this.blend = new MachiColorBlend(resolveMachiPalette(options.theme, options.song.seed, MACHI_SCENES[sceneId].resolveArt));
@@ -350,8 +351,6 @@ export class MachiRuntime {
         this.camera.onCommit = view => this.options.onViewChange?.(view, this.stageId);
         this.camera.onWake = () => this.wake();
         this.camera.setMotion(options.tuning.motion, options.tuning.motionSpeed);
-        this.resizeObserver = new ResizeObserver(this.onResize);
-        this.resizeObserver.observe(options.host);
         this.resize(options.host.clientWidth, options.host.clientHeight);
         this.clock.paused = this.paused || this.staticMode;
     }
@@ -409,7 +408,7 @@ export class MachiRuntime {
 
     /**
      * 把这一帧会用到的着色器都交给 GPU 去编（不等结果）：主场景画进后处理的 HDR 目标，倒影画进倒影目标（只有 REFLECT 图层，
-     * 不带灯），后处理各道 pass 按各自的目标。都要和真正画时同一个目标，不然编出的变体用不上（programWarmup.ts）。
+     * 不带灯），后处理各道 pass 按各自的目标。都要和真正画时同一个目标，不然编出的变体用不上（threeStage.ts）。
      */
     private compilePrograms() {
         const camera = this.camera.camera;
@@ -551,29 +550,24 @@ export class MachiRuntime {
         return this.pendingScene ?? this.stageId;
     }
 
-    private readonly onContextLost = (event: Event) => {
-        event.preventDefault();
-        console.warn('[Machi] WebGL context lost, rebuilding the runtime');
-        this.stopLoop();
-        this.options.onContextLost();
-    };
-
-    private readonly onResize = (entries: ResizeObserverEntry[]) => {
-        const entry = entries[0];
-        if (!entry) return;
-        this.resize(entry.contentRect.width, entry.contentRect.height);
+    private readonly onResize = (width: number, height: number) => {
+        this.applySize(width, height);
         this.wake();
     };
 
-    private resize(width: number, height: number) {
+    private applySize(width: number, height: number) {
         const w = Math.max(1, Math.round(width));
         const h = Math.max(1, Math.round(height));
         this.size = { width: w, height: h };
-        this.renderer.setSize(w, h, false);
         this.camera.setAspect(w, h);
         this.post.setSize();
         this.reflection.setSize(w * this.pixelRatio, h * this.pixelRatio);
         this.wantsFrame = true;
+    }
+
+    private resize(width: number, height: number) {
+        this.applySize(width, height);
+        this.host.setSize(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
     }
 
     /** 画质设置 + 自动降级的格数 → 实际用的渲染参数。 */
@@ -591,7 +585,7 @@ export class MachiRuntime {
         const quality = this.resolveQuality();
         this.renderQuality = quality;
         this.pixelRatio = quality.pixelRatio;
-        this.renderer.setPixelRatio(quality.pixelRatio);
+        this.host.setPixelRatio(quality.pixelRatio);
         if (quality.reflectionScale > 0) this.reflection.setScale(quality.reflectionScale, this.size.width * quality.pixelRatio, this.size.height * quality.pixelRatio);
         this.ground.setReflections(quality.reflectionScale > 0);
         this.skyLights.setShadowMapSize(quality.shadowMapSize);
@@ -676,27 +670,16 @@ export class MachiRuntime {
     }
 
     private wake() {
-        if (this.disposed || this.raf || this.holding || this.fadePhase === 'building') return;
-        this.clock.resync();
-        this.raf = requestAnimationFrame(this.frame);
-    }
-
-    private stopLoop() {
-        if (this.raf) cancelAnimationFrame(this.raf);
-        this.raf = 0;
-    }
-
-    private readonly frame = (now: number) => {
-        this.raf = 0;
         if (this.disposed || this.holding || this.fadePhase === 'building') return;
+        this.clock.resync();
+        this.host.wake(this.frame);
+    }
+
+    private readonly frame = (now: number): boolean => {
+        if (this.disposed || this.holding || this.fadePhase === 'building') return false;
         this.renderFrame(now);
-        // 这一帧里可能已经有人 wake() 排过下一帧（镜头摆位、换场景都会叫醒）：再排一次就多出一条并行的渲染链，
-        // 每个刷新周期画两遍，而且会越滚越多。
-        if (this.raf) return;
         const animating = !this.clock.paused;
-        if (animating || this.camera.busy || this.stage.busy || this.wantsFrame || this.environmentMoving || this.fadePhase !== 'idle') {
-            this.raf = requestAnimationFrame(this.frame);
-        }
+        return animating || this.camera.busy || this.stage.busy || this.wantsFrame || this.environmentMoving || this.fadePhase !== 'idle';
     };
 
     /** 推进一帧并画出来。 */
@@ -1097,15 +1080,12 @@ export class MachiRuntime {
         if (this.disposed) return;
         this.disposed = true;
         this.lifetime.abort();
-        this.stopLoop();
+        this.host.stop();
         window.clearTimeout(this.signRepaintTimer);
         window.clearInterval(this.clockTimer);
-        this.resizeObserver.disconnect();
         this.camera.dispose();
         withdrawMachiShownScene(this);
         withdrawMachiDegrade(this);
-        const canvas = this.renderer.domElement;
-        canvas.removeEventListener('webglcontextlost', this.onContextLost);
         // 起步中途被拆时场景可能还没建。
         this.stage?.dispose();
         this.weather?.dispose();
@@ -1114,9 +1094,7 @@ export class MachiRuntime {
         this.reflection.dispose();
         this.post.dispose();
         this.sky.dispose();
-        this.renderer.dispose();
-        this.renderer.forceContextLoss();
-        canvas.remove();
+        this.host.dispose();
         if (window.__machiDebug?.runtime === this) delete window.__machiDebug;
     }
 }
