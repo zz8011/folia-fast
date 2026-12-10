@@ -28,7 +28,8 @@ export const useElectronWindowChrome = () => {
 
     useEffect(() => {
         // The main process polls the unlock hotspot itself, so it has to know which side the row is on.
-        void window.electron?.setMainWindowClickThroughUnlockHover(false, window.innerWidth, lastPointer.current, titlebarSide);
+        if (!window.electron?.setMainWindowClickThroughUnlockHover) return;
+        void window.electron.setMainWindowClickThroughUnlockHover(false, window.innerWidth, lastPointer.current, titlebarSide);
     }, [titlebarSide]);
 
     useEffect(() => {
