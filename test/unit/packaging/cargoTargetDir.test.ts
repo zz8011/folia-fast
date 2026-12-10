@@ -1,0 +1,50 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { resolveCargoTargetDir as resolveWindowToLayerTargetDir } from '../../../packaging/linux/build-windowtolayer.mjs';
+import { resolveCargoTargetDir as resolveWallpaperHelperTargetDir } from '../../../packaging/windows/build-wallpaper-helper.mjs';
+
+// test/unit/packaging/cargoTargetDir.test.ts
+// 两个打包脚本不能把 release 产物硬编码在 <workspace>/target/release：机器配了全局 Cargo target-dir
+// （~/.cargo/config.toml 或 CARGO_TARGET_DIR）时，cargo 会把产物放到别处，硬编码会复制不到东西。
+// 这里钉住两个脚本共用的 resolveCargoTargetDir：从 cargo metadata 的 target_directory 取真实位置。
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(TEST_DIR, '../../..');
+const SCRIPTS = ['packaging/linux/build-windowtolayer.mjs', 'packaging/windows/build-wallpaper-helper.mjs'];
+
+describe('packaging cargo target dir', () => {
+    it('两个打包脚本都不再硬编码 <workspace>/target/release', () => {
+        for (const script of SCRIPTS) {
+            const source = readFileSync(path.join(ROOT, script), 'utf8');
+            expect(source).toContain('resolveCargoTargetDir');
+            expect(source).toContain("'metadata', '--format-version=1', '--no-deps', '--manifest-path', manifestPath");
+            expect(source).not.toContain("path.join(SRC_DIR, 'target', 'release'");
+        }
+    });
+
+    it('自定义 CARGO_TARGET_DIR 下解析到外部的 target_directory', () => {
+        const tempRoot = mkdtempSync(path.join(tmpdir(), 'folia-cargo-target-dir-'));
+        const manifestDir = path.join(tempRoot, 'fixture');
+        const externalTarget = path.join(tempRoot, 'external-target');
+        mkdirSync(path.join(manifestDir, 'src'), { recursive: true });
+        writeFileSync(path.join(manifestDir, 'Cargo.toml'), '[package]\nname = "cargo-target-dir-fixture"\nversion = "0.1.0"\nedition = "2021"\n');
+        writeFileSync(path.join(manifestDir, 'src', 'main.rs'), 'fn main() {}\n');
+        const manifestPath = path.join(manifestDir, 'Cargo.toml');
+        const previous = process.env.CARGO_TARGET_DIR;
+        process.env.CARGO_TARGET_DIR = externalTarget;
+        try {
+            expect(resolveWindowToLayerTargetDir(manifestPath)).toBe(externalTarget);
+            expect(resolveWallpaperHelperTargetDir(manifestPath)).toBe(externalTarget);
+        } finally {
+            if (previous === undefined) {
+                delete process.env.CARGO_TARGET_DIR;
+            } else {
+                process.env.CARGO_TARGET_DIR = previous;
+            }
+            rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+});

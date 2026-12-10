@@ -268,6 +268,8 @@ export async function installBaseState(
         onWindowFullscreenChanged: () => () => {},
         // AppShell 一挂载就问窗口带不带系统红绿灯。
         hasNativeTrafficLights: async () => false,
+        // useElectronWindowChrome 一挂载就调用；桩里缺了会在非完整 bridge 下抛错（103 例 E2E 白屏）。
+        setMainWindowClickThroughUnlockHover: async () => undefined,
       },
     });
 
