@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +45,39 @@ describe('packaging cargo target dir', () => {
             } else {
                 process.env.CARGO_TARGET_DIR = previous;
             }
+            rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('P1-1：相对 CARGO_TARGET_DIR 以 manifest 目录为 cwd 解析（Windows 脚本）', () => {
+        const tempRoot = mkdtempSync(path.join(tmpdir(), 'folia-cargo-rel-target-'));
+        const manifestDir = path.join(tempRoot, 'fixture');
+        mkdirSync(path.join(manifestDir, 'src'), { recursive: true });
+        writeFileSync(path.join(manifestDir, 'Cargo.toml'), '[package]\nname = "cargo-rel-target-fixture"\nversion = "0.1.0"\nedition = "2021"\n');
+        writeFileSync(path.join(manifestDir, 'src', 'main.rs'), 'fn main() {}\n');
+        const manifestPath = path.join(manifestDir, 'Cargo.toml');
+        const previous = process.env.CARGO_TARGET_DIR;
+        process.env.CARGO_TARGET_DIR = 'custom-rel-target';
+        try {
+            expect(resolveWallpaperHelperTargetDir(manifestPath)).toBe(path.join(realpathSync(manifestDir), 'custom-rel-target'));
+        } finally {
+            if (previous === undefined) {
+                delete process.env.CARGO_TARGET_DIR;
+            } else {
+                process.env.CARGO_TARGET_DIR = previous;
+            }
+            rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+
+    it('P1-2：经 symlink 直接执行 Windows 打包脚本仍进入 isMain（不静默跳过）', () => {
+        const tempRoot = mkdtempSync(path.join(tmpdir(), 'folia-cargo-symlink-'));
+        const linkPath = path.join(tempRoot, 'build-wallpaper-helper-link.mjs');
+        symlinkSync(path.join(ROOT, 'packaging', 'windows', 'build-wallpaper-helper.mjs'), linkPath);
+        try {
+            const stdout = execFileSync(process.execPath, [linkPath], { encoding: 'utf8' });
+            expect(stdout).toContain('[wallpaper-helper] non-Windows host, skipping build');
+        } finally {
             rmSync(tempRoot, { recursive: true, force: true });
         }
     });

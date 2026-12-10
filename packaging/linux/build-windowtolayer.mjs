@@ -8,7 +8,7 @@
 // for FOLIA_WINDOWTOLAYER_PATH (see resolveWindowToLayerPath in electron/main.cjs). No-op on
 // non-Linux hosts.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,7 +28,24 @@ const PATCHES = [
 ];
 
 const force = process.argv.includes('--force');
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// 经符号链接或 Windows 大小写路径直接执行时，path.resolve(argv[1]) 与 import.meta.url 是同一
+// 文件的不同写法，直接比较会误判成非入口并静默跳过构建；两侧 canonicalize 后再比。
+function canonicalizePath(candidate) {
+  try {
+    const realpath = realpathSync.native ?? realpathSync;
+    return realpath(candidate);
+  } catch {
+    return path.resolve(candidate);
+  }
+}
+
+const isMain = process.argv[1] && (() => {
+  const entry = canonicalizePath(process.argv[1]);
+  const modulePath = canonicalizePath(fileURLToPath(import.meta.url));
+  return process.platform === 'win32'
+    ? entry.toLowerCase() === modulePath.toLowerCase()
+    : entry === modulePath;
+})();
 
 function run(command, args) {
   execFileSync(command, args, { stdio: 'inherit' });
