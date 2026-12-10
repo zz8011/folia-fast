@@ -66,6 +66,9 @@ describe('凝彩 without layer images', () => {
             root!.render(React.createElement(VisualizerBackdrop, { entry, props, children: React.createElement(VisualizerTempera, props) }));
         });
         expect(rebuildKeys.length).toBeGreaterThan(1);
-        expect(new Set(rebuildKeys.map(key => key[1])).size).toBe(1);
+        // The blobs map is the only Map in the key (the rest: currentTime, antialias, lyricsFontScale, staticMode).
+        const blobMaps = rebuildKeys.map(key => key.find(entry => entry instanceof Map));
+        expect(blobMaps.every(entry => entry instanceof Map)).toBe(true);
+        expect(new Set(blobMaps).size).toBe(1);
     });
 });

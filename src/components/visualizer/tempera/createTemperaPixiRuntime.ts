@@ -1,4 +1,5 @@
 import type { MotionValue } from 'framer-motion';
+import type { Application, Container } from 'pixi.js';
 import type { LyricRenderScale, TemperaTuning, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
 import {
@@ -7,6 +8,14 @@ import {
     unloadPixiDisplayTree,
 } from '../pixi/pixiDisplayResources';
 import { snapResolutionToTexturePool } from '../pixi/pixiTextureBudget';
+import {
+    createPixiStageApp,
+    type PixiModule,
+    type PixiSceneMetadata,
+    type PixiSceneViewport,
+    PixiSceneRuntime,
+    type PixiStageOptions,
+} from '../pixi/pixiSceneRuntime';
 import type { TemperaProgram } from './types';
 import { findTemperaParagraphIndexAtTime } from './temperaProgram';
 import {
@@ -14,11 +23,6 @@ import {
     buildTemperaScene,
     type TemperaSceneView,
 } from './temperaSceneBuilder';
-import { PixiSceneCache } from '../pixiSceneCache';
-import { PixiSongSwap } from '../pixiSongSwap';
-import { loadPixi } from '../pixi/loadPixi';
-import { linkPixiPrograms } from '../pixi/pixiProgramLinks';
-import { makePixiContext } from '../pixi/pixiWebGLContext';
 import { setTemperaTransitionBlur } from './temperaSceneFilters';
 import { destroyTemperaGradientFills } from './temperaShapes';
 import { TemperaImageTextures } from './temperaImageTextures';
@@ -43,19 +47,13 @@ import {
 // Owns Pixi lifecycle and mutates bounded scene views directly from absolute playback time.
 // Tempera loads no external textures, so destroy only walks filters -> containers -> app.
 // 片尾海报、画框与擦除块、图片纹理池、shot 逐帧姿态和场景转场决策在相邻模块；这里只管生命周期、
-// 段落场景缓存、换歌交接和每帧调度。
-type PixiModule = typeof import('pixi.js');
+// 段落场景缓存、换歌交接和每帧调度；建上下文、第一帧、尺寸跟随、暂停这些宿主控制流在
+// pixi/pixiSceneRuntime.ts 的公共骨架里。
 
 /** How long 墨染奥行's camera and glyph depth take to ease in or out when the effect is switched. */
 const DEPTH_EASE_SECONDS = 0.6;
 /** How long the 景深 slider must rest before the scenes are rebuilt with the new baked blur. */
 const DEPTH_BLUR_REBAKE_MS = 250;
-
-export interface TemperaSongMetadata {
-    title?: string | null;
-    artist?: string | null;
-    album?: string | null;
-}
 
 /**
  * Everything about the runtime that belongs to one track. Swapped in place rather than rebuilt -
@@ -73,37 +71,27 @@ export interface TemperaSongContext {
     coverColors: string[];
 }
 
-export interface TemperaRuntimeOptions {
-    host: HTMLDivElement;
-    /** Track identity of `program`; see TemperaSongContext.seed. */
-    songSeed?: string | number;
-    program: TemperaProgram;
-    theme: Theme;
+export interface TemperaRuntimeOptions extends PixiStageOptions {
+    /** Everything about the song on screen; swapped in place rather than rebuilt - see `swapSong`. */
+    song: TemperaSongContext;
     tuning: TemperaTuning;
-    /**
-     * 分辨率倍数（#929，全局挡位叠上样式覆盖）：乘在 `textureResolution` 上再做纹理池吸附。
-     * 就地改，见 setRenderScale。
-     */
-    renderScale: LyricRenderScale;
-    /** 画布开不开 MSAA（#929）：「自动」时就是原来的 `!postProcessEnabled`。只在建上下文时定，变了由外壳重建。 */
-    antialias: boolean;
     currentTime: MotionValue<number>;
     lyricsFontScale: number;
     staticMode: boolean;
-    coverColors?: string[];
     /** Stored files for the user's placed images, keyed by placement id. */
     imageBlobs?: Map<string, Blob>;
-    paused: boolean;
     songTitle?: string | null;
     songArtist?: string | null;
     songAlbum?: string | null;
-    signal?: AbortSignal;
 }
-
 
 /**
  * 渲染器实际用的 resolution：`textureResolution` 是样式原来的像素密度（base），乘上分辨率倍数（#929）
  * 后再吸附到纹理池档位。
+ *
+ * It depends on the viewport as well as the setting, so it is recomputed on every resize and
+ * every tuning change rather than read off the tuning - and the fixed-resolution filter
+ * passes are derived from this, never from `tuning.textureResolution`.
  */
 const resolveTemperaRenderResolution = (
     width: number,
@@ -112,45 +100,17 @@ const resolveTemperaRenderResolution = (
     renderScale: LyricRenderScale,
 ) => snapResolutionToTexturePool(width, height, resolveLyricPixelRatio(tuning.textureResolution, renderScale));
 
-/** The incoming scene and poster, built a frame before the cut needs them. */
-interface TemperaStagedSong {
-    scene: TemperaSceneView;
+/** A paragraph scene as the cache and the handover hold it. */
+interface TemperaSceneEntry {
     index: number;
+    holder: Container;
+    scene: TemperaSceneView;
+    /** Only the entry staged for a handover carries a poster, built on the same frame as its scene. */
     credits: TemperaCreditsView | null;
 }
 
-export class TemperaPixiRuntime {
-    /**
-     * Scenes the song handover replaced wait in the cache's retired queue to be freed. Destroying
-     * a scene walks every shot and every glyph's Text, and doing that for the whole cache on the
-     * frame the swap lands is exactly the stall the wipe was supposed to hide. They are dropped
-     * one per frame once the sweep is over instead.
-     */
-    private readonly sceneCache = new PixiSceneCache<TemperaSceneView>({
-        count: () => this.options.program.paragraphs.length,
-        build: index => {
-            const scene = this.buildScene(this.liveSong, index);
-            this.sceneContainer.addChild(scene.container);
-            return scene;
-        },
-        destroy: scene => this.destroyScene(scene),
-        detach: scene => this.sceneContainer.removeChild(scene.container),
-    });
-    private activeParagraphIndex = -1;
-    private destroyed = false;
-    private resizeObserver: ResizeObserver | null = null;
-    private lastWidth = 0;
-    private lastHeight = 0;
-    /**
-     * What the renderer is actually running at: `textureResolution` times the 分辨率 multiplier
-     * (#929), after the texture-pool snap.
-     * It depends on the viewport as well as the setting, so it is recomputed on every resize and
-     * every tuning change rather than read off the tuning - and the fixed-resolution filter
-     * passes are derived from this, never from `tuning.textureResolution`.
-     */
-    private renderResolution = 1;
-
-    private sceneContainer!: import('pixi.js').Container;
+export class TemperaPixiRuntime extends PixiSceneRuntime<TemperaRuntimeOptions, TemperaSceneEntry> {
+    private sceneContainer!: Container;
     private creditsLayer!: TemperaCreditsLayer;
     private imageTextures!: TemperaImageTextures;
     private overlay!: TemperaOverlay;
@@ -167,138 +127,99 @@ export class TemperaPixiRuntime {
     private depthMixAt: number | null = null;
     /** Pending rebuild for a 景深 change: the parallax follows the slider live, the baked blur once it rests. */
     private depthBlurTimer: ReturnType<typeof setTimeout> | null = null;
+
     /**
-     * An in-flight song handover, spread over exactly two frames. A track change is a plain cut
-     * here - no wipe, no dissolve - but a cut must not also be a stall, so the incoming scene is
-     * built on the first frame while the outgoing song still holds the picture, and the content
-     * changes on the second. What it replaces is freed later, one scene per frame.
+     * The poster. Tempera keeps no cached poster to drop: the one staged for a handover is put
+     * straight on, anything else is drawn on the spot against the song now on screen.
      */
-    private readonly songSwap = new PixiSongSwap<TemperaSongContext, TemperaStagedSong>({
-        stage: song => this.stageSong(song),
-        commit: (song, staged) => this.commitSongContext(song, staged),
-        discard: staged => this.discardStaged(staged),
-    });
+    protected readonly credits = {
+        invalidate: (staged?: TemperaSceneEntry | null) => {
+            // Before the first resize pass there is nothing sized to redraw; the install pass
+            // will draw both against real dimensions.
+            if (this.width <= 0 || this.height <= 0) return;
+            if (staged) {
+                // Installed here, so from here on it is the layer's: the scene it was built beside
+                // must not take it down when the cache retires that scene.
+                this.creditsLayer.adopt(staged.credits, this.width, this.height);
+                staged.credits = null;
+            } else {
+                this.drawCredits();
+            }
+        },
+    };
 
     private constructor(
-        private readonly pixi: PixiModule,
-        private readonly options: TemperaRuntimeOptions,
-        private readonly app: import('pixi.js').Application,
-    ) { }
+        pixi: PixiModule,
+        options: TemperaRuntimeOptions,
+        app: Application,
+    ) {
+        super(pixi, options, app, 'Tempera');
+    }
 
     static async create(options: TemperaRuntimeOptions) {
-        const pixi = await loadPixi();
-        // The options the WebGL context is made with, ahead of Pixi (makePixiContext).
-        const contextOptions = {
-            backgroundAlpha: 0,
-            // With post-processing the scene is drawn into the filters' own multisampled target and
-            // the back buffer only gets the filtered picture and the frame marks: its 4-sample buffer
-            // would cost about 70 MB of video memory for those. The marks' edges are then not
-            // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way. The
-            // resolved value is in VisualizerTempera's rebuildKey, so a change rebuilds this runtime.
-            antialias: options.antialias,
-            powerPreference: 'high-performance',
-            // The lyric layer's difference filter declares blendRequired; without the back
-            // buffer the WebGL renderer skips the whole filter stack for that container.
-            useBackBuffer: true,
-        } as const;
-        const context = await makePixiContext(pixi, contextOptions, options.signal);
-        const app = new pixi.Application();
-        const width = Math.max(options.host.clientWidth, 320);
-        const height = Math.max(options.host.clientHeight, 240);
-        const resolution = resolveTemperaRenderResolution(width, height, options.tuning, options.renderScale);
-        await app.init({
-            width,
-            height,
-            ...contextOptions,
-            ...context,
-            autoDensity: true,
-            resolution,
-            autoStart: false,
-            sharedTicker: false,
-            preference: 'webgl',
-        });
+        const { pixi, app } = await createPixiStageApp(
+            'Tempera',
+            options,
+            (_devicePixelRatio, scale, viewport) => (
+                resolveTemperaRenderResolution(viewport.width, viewport.height, options.tuning, scale)
+            ),
+            {
+                // With post-processing the scene is drawn into the filters' own multisampled target and
+                // the back buffer only gets the filtered picture and the frame marks: its 4-sample buffer
+                // would cost about 70 MB of video memory for those. The marks' edges are then not
+                // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way. The
+                // resolved value is in VisualizerTempera's rebuildKey, so a change rebuilds this runtime.
+                //
+                // The lyric layer's difference filter declares blendRequired; without the back
+                // buffer the WebGL renderer skips the whole filter stack for that container.
+                useBackBuffer: true,
+            },
+        );
         const runtime = new TemperaPixiRuntime(pixi, options, app);
-        runtime.renderResolution = resolution;
         runtime.depthOn = getBeatEffectStrength(BEAT_EFFECT_IDS.temperaInkFlash) > 0;
         runtime.depthMix = runtime.depthOn ? 1 : 0;
         runtime.sceneContainer = new pixi.Container();
         // Paragraph scenes overlap during a boundary, so they must stack by paragraph order.
         runtime.sceneContainer.sortableChildren = true;
+        runtime.sceneLayer = runtime.sceneContainer;
         runtime.creditsLayer = new TemperaCreditsLayer(pixi);
         runtime.overlay = new TemperaOverlay(pixi);
         runtime.inkFlash = new TemperaInkFlash(pixi);
         app.stage.addChild(runtime.sceneContainer, runtime.creditsLayer.container, runtime.inkFlash.container, runtime.overlay.container);
-
-        // Textures are loaded once and shared by every scene: paragraph scenes are rebuilt as
-        // playback moves, and reloading a character cut-out on each one would thrash.
+        // 纹理池和图层一起建好（里面还是空的，图片在 loadAssets 里才读）：建上下文期间就被取消的创建，
+        // ready() 的回滚走到 releaseLayers() 时池已经在，收尾不出错，应用不会漏销毁。
         runtime.imageTextures = new TemperaImageTextures(pixi);
-        await runtime.imageTextures.load(options.imageBlobs, () => runtime.destroyed);
+        return runtime.ready();
+    }
 
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Tempera runtime creation was cancelled', 'AbortError');
-        }
-        await runtime.install();
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Tempera runtime creation was cancelled', 'AbortError');
-        }
-        return runtime;
+    protected override resolveResolution(
+        _devicePixelRatio: number,
+        scale: LyricRenderScale,
+        viewport: PixiSceneViewport,
+    ): number {
+        return resolveTemperaRenderResolution(viewport.width, viewport.height, this.options.tuning, scale);
     }
 
     /**
-     * The first frame, in steps the page runs between: the first scene is built in a task of its own,
-     * its shader programs are linked while the page goes on (linkPixiPrograms), and only then does the
-     * canvas go on the page, drawn. Returns early when the creation is cancelled meanwhile.
+     * Textures are loaded once and shared by every scene: paragraph scenes are rebuilt as
+     * playback moves, and reloading a character cut-out on each one would thrash.
      */
-    private async install() {
-        await new Promise((resolve) => { window.setTimeout(resolve); });
-        if (this.options.signal?.aborted) return;
-        this.resizeToHost();
-        this.renderFrame();
-        await linkPixiPrograms(this.pixi, this.app.renderer, this.app.stage, 'Tempera', this.options.signal);
-        if (this.options.signal?.aborted) return;
-        this.options.host.appendChild(this.app.canvas);
-        this.app.canvas.style.cssText = 'width:100%;height:100%;display:block';
-        this.app.ticker.add(this.renderFrame);
-        this.resizeObserver = new ResizeObserver(() => {
-            if (this.destroyed || !this.resizeToHost()) return;
-            if (this.options.paused) this.renderOnce();
-        });
-        this.resizeObserver.observe(this.options.host);
-        this.app.renderer.render(this.app.stage);
-        if (!this.options.paused) this.app.start();
+    protected override async loadAssets() {
+        await this.imageTextures.load(this.options.imageBlobs, () => this.destroyed);
     }
 
-    /**
-     * The resolution to render this viewport at. Falls back to the host's own size so it is
-     * still right if a tuning change arrives before the first resize pass has run.
-     */
-    private resolveRenderResolution(tuning: TemperaTuning) {
-        const width = this.lastWidth || Math.max(this.options.host.clientWidth, 320);
-        const height = this.lastHeight || Math.max(this.options.host.clientHeight, 240);
-        return resolveTemperaRenderResolution(width, height, tuning, this.options.renderScale);
-    }
-
-    private resizeToHost() {
-        if (this.destroyed) return false;
-        const width = Math.max(this.options.host.clientWidth, 320);
-        const height = Math.max(this.options.host.clientHeight, 240);
-        if (width === this.lastWidth && height === this.lastHeight) return false;
-        this.lastWidth = width;
-        this.lastHeight = height;
-        // The snap is a function of the viewport, not just the setting: a resize can move the
-        // pass across a pool boundary on its own. Passing it to `resize` keeps the surface and
-        // its resolution on one call, and the scenes are dropped below anyway.
-        this.renderResolution = this.resolveRenderResolution(this.options.tuning);
-        this.app.renderer.resize(width, height, this.renderResolution);
+    protected override onResized() {
         // Staged against the old viewport, so its layout no longer fits.
         this.songSwap.dropStaged();
+        // The snap is a function of the viewport, not just the setting: a resize can move the
+        // pass across a pool boundary on its own. The scenes are dropped below anyway.
         this.clearScenes();
-        this.drawCredits(width, height);
-        this.drawOverlay(width, height);
-        return true;
+        this.drawCredits();
+        this.drawOverlay();
     }
+
+    /** 旧布局留着就是错的：场景在上面已经清掉，不需要再等一拍重建。 */
+    protected override afterResized() { }
 
     /** The incoming or live song's poster, against the metadata and tuning in force right now. */
     private buildCreditsView(
@@ -320,20 +241,20 @@ export class TemperaPixiRuntime {
         }, scenePalette, width, height);
     }
 
-    private drawCredits(width: number, height: number) {
+    private drawCredits() {
         this.creditsLayer.adopt(
             this.buildCreditsView(
-                this.liveSong,
-                this.sceneCache.get(Math.max(0, this.activeParagraphIndex))?.palette,
-                width,
-                height,
+                this.options.song,
+                this.sceneCache.get(Math.max(0, this.activeIndex))?.scene.palette,
+                this.width,
+                this.height,
             ),
-            width,
-            height,
+            this.width,
+            this.height,
         );
     }
 
-    setSongMetadata(metadata: TemperaSongMetadata) {
+    setSongMetadata(metadata: PixiSceneMetadata) {
         if (this.destroyed) return;
         const changed = this.options.songTitle !== metadata.title
             || this.options.songArtist !== metadata.artist
@@ -351,41 +272,26 @@ export class TemperaPixiRuntime {
             // staged card carries the outgoing song's name and has to be rebuilt.
             const pending = swap.song;
             const staged = swap.staged;
-            if (pending && staged && this.lastWidth > 0 && this.lastHeight > 0) {
+            if (pending && staged && this.width > 0 && this.height > 0) {
                 const stale = staged.credits;
                 staged.credits = this.buildCreditsView(
                     pending,
                     staged.scene.palette,
-                    this.lastWidth,
-                    this.lastHeight,
+                    this.width,
+                    this.height,
                 );
                 if (stale) this.creditsLayer.destroyView(stale);
             }
             return;
         }
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawCredits(this.lastWidth, this.lastHeight);
+        if (this.width > 0 && this.height > 0) {
+            this.drawCredits();
             if (this.options.paused) this.renderOnce();
         }
     }
 
-    private drawOverlay(width: number, height: number) {
-        this.overlay.draw(width, height, this.options.tuning, this.options.theme);
-    }
-
-    private clearScenes() {
-        this.sceneCache.clear();
-        this.activeParagraphIndex = -1;
-    }
-
-    /**
-     * Takes the cache off screen without paying for its teardown yet. Used only by the song
-     * handover: freeing every glyph's Text on the frame the swap lands is precisely the stall
-     * the block was drawn to hide.
-     */
-    private retireScenes() {
-        this.sceneCache.retireAll();
-        this.activeParagraphIndex = -1;
+    protected override drawOverlay() {
+        this.overlay.draw(this.width, this.height, this.options.tuning, this.options.song.theme);
     }
 
     private destroyScene(scene: TemperaSceneView) {
@@ -424,27 +330,45 @@ export class TemperaPixiRuntime {
         }, song.program.paragraphs[index]);
     }
 
-    /** The live song as a context, for building scenes against what is currently on screen. */
-    private get liveSong(): TemperaSongContext {
-        return {
-            seed: this.options.songSeed,
-            program: this.options.program,
-            theme: this.options.theme,
-            coverColors: this.options.coverColors ?? [],
-        };
+    protected override buildEntry(song: TemperaSongContext, index: number): TemperaSceneEntry {
+        const scene = this.buildScene(song, index);
+        return { index, holder: scene.container, scene, credits: null };
     }
 
-    private renderFrame = () => {
+    /** A staged entry also carries the poster built beside its scene; a cached one never does. */
+    protected override destroyEntry(entry: TemperaSceneEntry) {
+        this.destroyScene(entry.scene);
+        if (entry.credits) this.creditsLayer.destroyView(entry.credits);
+    }
+
+    protected override findParagraphIndex(song: TemperaSongContext, time: number) {
+        return findTemperaParagraphIndexAtTime(song.program, time);
+    }
+
+    /**
+     * A track change is a plain cut here - no wipe, no dissolve - but a cut must not also be a
+     * stall: the incoming scene and poster are built on the first frame while the outgoing song
+     * still holds the picture, and the content changes on the second. What it replaces is freed
+     * later, one scene per frame.
+     */
+    protected override stageEntry(song: TemperaSongContext, index: number) {
+        const entry = super.stageEntry(song, index);
+        entry.credits = this.buildCreditsView(song, entry.scene.palette, this.width, this.height);
+        return entry;
+    }
+
+    protected renderFrame = () => {
         if (this.destroyed) return;
         const time = this.options.currentTime.get();
         // Advanced before the paragraph lookup so a cut lands on this frame's scene selection
         // instead of leaving one frame of the outgoing program on the incoming one.
         this.songSwap.advance();
         this.updateDepthSwitch();
-        if (this.options.program.paragraphs.length === 0) return;
-        const paragraphIndex = findTemperaParagraphIndexAtTime(this.options.program, time);
-        if (paragraphIndex !== this.activeParagraphIndex) {
-            this.activeParagraphIndex = paragraphIndex;
+        const program = this.options.song.program;
+        if (program.paragraphs.length === 0) return;
+        const paragraphIndex = findTemperaParagraphIndexAtTime(program, time);
+        if (paragraphIndex !== this.activeIndex) {
+            this.activeIndex = paragraphIndex;
             this.sceneCache.ensure(paragraphIndex);
             this.sceneCache.prune(paragraphIndex);
         } else if (!this.songSwap.active) {
@@ -457,7 +381,7 @@ export class TemperaPixiRuntime {
             const previous = paragraphIndex - 1;
             if (this.sceneCache.hasRetired) {
                 this.sceneCache.drainRetired();
-            } else if (next < this.options.program.paragraphs.length && !this.sceneCache.has(next)) {
+            } else if (next < program.paragraphs.length && !this.sceneCache.has(next)) {
                 this.sceneCache.ensure(next);
             } else if (previous >= 0 && !this.sceneCache.has(previous)) {
                 this.sceneCache.ensure(previous);
@@ -465,9 +389,9 @@ export class TemperaPixiRuntime {
         }
         // The size the renderer was last fitted to. Reading the host here instead would force a
         // synchronous layout every frame, and the ResizeObserver refits both together anyway.
-        const width = this.lastWidth || Math.max(this.options.host.clientWidth, 320);
-        const height = this.lastHeight || Math.max(this.options.host.clientHeight, 240);
-        const finalParagraph = this.options.program.paragraphs.at(-1);
+        const width = this.width || Math.max(this.options.host.clientWidth, 320);
+        const height = this.height || Math.max(this.options.host.clientHeight, 240);
+        const finalParagraph = program.paragraphs.at(-1);
         const creditsFrame = resolveTemperaCreditsFrame(
             time,
             finalParagraph?.endTime ?? Number.POSITIVE_INFINITY,
@@ -476,7 +400,7 @@ export class TemperaPixiRuntime {
         let wipeDrawn = false;
 
         const transitionsEnabled = this.options.tuning.enableTransitions && !this.options.staticMode;
-        const outgoingTransition = this.options.program.paragraphs[paragraphIndex]?.transitionOut ?? null;
+        const outgoingTransition = program.paragraphs[paragraphIndex]?.transitionOut ?? null;
         /**
          * A translating transition needs something on the other side. Paragraph boundaries
          * often sit in a gap with no lyric at all, and the next scene used to be drawn only
@@ -491,7 +415,8 @@ export class TemperaPixiRuntime {
             && outgoingTransition.kind !== 'block-wipe'
             && time >= outgoingTransition.startTime;
 
-        this.sceneCache.forEach((scene, index) => {
+        this.sceneCache.forEach((entry, index) => {
+            const scene = entry.scene;
             const isActive = index === paragraphIndex;
             const isIncoming = preRoll && index === paragraphIndex + 1;
 
@@ -510,7 +435,7 @@ export class TemperaPixiRuntime {
             }
 
             const paragraphTransitionFrame = resolveTemperaSceneTransitionFrame(
-                this.options.program,
+                program,
                 scene,
                 index,
                 time,
@@ -531,11 +456,11 @@ export class TemperaPixiRuntime {
                     && resolveTemperaShotExit(shot, time) < 1;
                 setPixiDisplayTreeVisibility(shot.container, isShotActive || isHandingOff);
                 if (!shot.container.visible) return;
-                updateTemperaShot(shot, time, width, height, this.options.tuning, this.options.theme, this.depthMix);
+                updateTemperaShot(shot, time, width, height, this.options.tuning, this.options.song.theme, this.depthMix);
             });
             scene.activeShotIndex = activeShotIndex;
 
-            const isFinalScene = index === this.options.program.paragraphs.length - 1;
+            const isFinalScene = index === program.paragraphs.length - 1;
             const lyricAlpha = isFinalScene && hasCredits ? creditsFrame.lyricAlpha : 1;
             scene.container.alpha = transitionFrame.alpha * lyricAlpha;
             scene.container.pivot.set(width / 2, height / 2);
@@ -601,97 +526,8 @@ export class TemperaPixiRuntime {
             this.inkFlash.update({ time: hitTime, width, height, strength, hits: null, paragraphIndex, inkColor: '' });
             return;
         }
-        const inkColor = this.sceneCache.get(paragraphIndex)?.palette.accent ?? this.options.theme.accentColor;
+        const inkColor = this.sceneCache.get(paragraphIndex)?.scene.palette.accent ?? this.options.song.theme.accentColor;
         this.inkFlash.update({ time: hitTime, width, height, strength, hits, paragraphIndex, inkColor });
-    }
-
-    renderOnce() {
-        if (this.destroyed || !this.app.canvas.isConnected) return;
-        this.renderFrame();
-        if (this.destroyed) return;
-        this.app.renderer.render(this.app.stage);
-    }
-
-    /**
-     * Hands the renderer a new track without rebuilding it. The argument is exactly the one that
-     * `setTuning` makes for tuning changes: a rebuild re-initialises WebGL, re-decodes every
-     * placed image and re-measures every line, and it does it with the canvas out of the DOM, so
-     * the frame goes empty for the whole async build. Here only the scene layer changes, under
-     * the block wipe that already exists for paragraph cuts.
-     *
-     * Resolves when the block has swept back off.
-     */
-    swapSong(next: TemperaSongContext, signal?: AbortSignal): Promise<void> {
-        if (this.destroyed) return Promise.resolve();
-        // Straight through when there is nothing to protect - no scene sized yet, an outgoing
-        // program with no paragraphs, a swap already running, an abort, or a paused renderer
-        // whose ticker is stopped and would never reach the second frame. A hitch none of these
-        // can show is not worth a frame of latency. And a swap that is not a track change never
-        // gets one either - see TemperaSongContext.seed.
-        if (
-            next.seed === this.options.songSeed
-            || this.songSwap.active
-            || this.lastWidth === 0
-            || this.options.program.paragraphs.length === 0
-            || this.options.paused
-            || signal?.aborted
-        ) {
-            this.commitSongContext(next);
-            if (this.options.paused) this.renderOnce();
-            return Promise.resolve();
-        }
-
-        return this.songSwap.begin(next, signal);
-    }
-
-    /** The cut itself. Mirrors `setTuning`'s rebuild branch, minus the synchronous teardown. */
-    private commitSongContext(
-        next: TemperaSongContext,
-        staged?: TemperaStagedSong | null,
-    ) {
-        this.options.songSeed = next.seed;
-        this.options.program = next.program;
-        this.options.theme = next.theme;
-        this.options.coverColors = next.coverColors;
-        // Neither of these walks a staged scene: it is deliberately not in the cache yet, so it
-        // survives the removal of the song it is replacing.
-        if (staged) this.retireScenes();
-        else this.clearScenes();
-        if (staged) {
-            staged.scene.container.visible = true;
-            this.sceneContainer.addChild(staged.scene.container);
-            this.sceneCache.adopt(staged.index, staged.scene);
-            // Adopted as the active paragraph so the frame that cuts builds nothing at all.
-            this.activeParagraphIndex = staged.index;
-        }
-        // Before the first resize pass there is nothing sized to redraw; the install pass
-        // will draw both against real dimensions.
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawOverlay(this.lastWidth, this.lastHeight);
-            if (staged) this.creditsLayer.adopt(staged.credits, this.lastWidth, this.lastHeight);
-            else this.drawCredits(this.lastWidth, this.lastHeight);
-        }
-    }
-
-    /** Frees a staged scene and poster that will never be adopted. */
-    private discardStaged(staged: { scene: TemperaSceneView; credits: TemperaCreditsView | null }) {
-        this.destroyScene(staged.scene);
-        if (staged.credits) this.creditsLayer.destroyView(staged.credits);
-    }
-
-    /**
-     * Builds the incoming scene and poster off screen. This is the expensive half of a track
-     * change - the layout fit loop over every grapheme, a `pixi.Text` per glyph, and the poster's
-     * own filters and discs - and it is spent here so the frame that cuts does none of it.
-     */
-    private stageSong(song: TemperaSongContext): TemperaStagedSong | null {
-        const index = findTemperaParagraphIndexAtTime(song.program, this.options.currentTime.get());
-        if (index < 0 || index >= song.program.paragraphs.length) return null;
-        const scene = this.buildScene(song, index);
-        scene.container.visible = false;
-        this.sceneContainer.addChild(scene.container);
-        const credits = this.buildCreditsView(song, scene.palette, this.lastWidth, this.lastHeight);
-        return { scene, index, credits };
     }
 
     /**
@@ -720,16 +556,26 @@ export class TemperaPixiRuntime {
         if (requiresTemperaSceneRebuild(previous, tuning)) {
             this.rebuildScenes();
         } else {
-            this.sceneCache.forEach(scene => {
-                scene.shots.forEach(shot => shot.images.applyPool(tuning.layerImages));
+            this.sceneCache.forEach(entry => {
+                entry.scene.shots.forEach(shot => shot.images.applyPool(tuning.layerImages));
             });
             if (previous.depthOfField !== tuning.depthOfField && this.depthOn) this.scheduleDepthBlurRebake();
             // The corner marks live only in the overlay, so toggling them needs no scene rebuild.
-            if (previous.showCornerMarks !== tuning.showCornerMarks && this.lastWidth > 0 && this.lastHeight > 0) {
-                this.drawOverlay(this.lastWidth, this.lastHeight);
+            if (previous.showCornerMarks !== tuning.showCornerMarks && this.width > 0 && this.height > 0) {
+                this.drawOverlay();
             }
         }
         if (this.options.paused) this.renderOnce();
+    }
+
+    /**
+     * The resolution to render this viewport at. Falls back to the host's own size so it is
+     * still right if a tuning change arrives before the first resize pass has run.
+     */
+    private resolveRenderResolution(tuning: TemperaTuning) {
+        const width = this.width || Math.max(this.options.host.clientWidth, 320);
+        const height = this.height || Math.max(this.options.host.clientHeight, 240);
+        return resolveTemperaRenderResolution(width, height, tuning, this.options.renderScale);
     }
 
     /**
@@ -747,6 +593,12 @@ export class TemperaPixiRuntime {
         if (this.options.paused) this.renderOnce();
     }
 
+    /**
+     * 静态模式编在场景里（转场、墨染都按它建），就地改不了：变了由外壳重建运行时（VisualizerTempera 的 rebuildKey）。
+     * 快换下的那个运行时不跟着改，免得它最后几帧按另一种模式画。
+     */
+    override setStaticMode() { }
+
     /** Drops every cached scene (they are rebuilt as playback reaches them) and redraws the overlay and poster. */
     private rebuildScenes() {
         this.cancelDepthBlurRebake();
@@ -755,9 +607,9 @@ export class TemperaPixiRuntime {
         this.clearScenes();
         // Before the first resize pass there is nothing sized to redraw; the install pass
         // will draw both against real dimensions.
-        if (this.lastWidth > 0 && this.lastHeight > 0) {
-            this.drawOverlay(this.lastWidth, this.lastHeight);
-            this.drawCredits(this.lastWidth, this.lastHeight);
+        if (this.width > 0 && this.height > 0) {
+            this.drawOverlay();
+            this.drawCredits();
         }
     }
 
@@ -787,33 +639,11 @@ export class TemperaPixiRuntime {
         this.depthBlurTimer = null;
     }
 
-    setPaused(paused: boolean) {
-        if (this.destroyed) return;
-        this.options.paused = paused;
-        if (paused) {
-            this.app.stop();
-            this.renderOnce();
-        } else {
-            this.app.start();
-        }
-    }
-
-    destroy() {
-        if (this.destroyed) return;
-        this.destroyed = true;
+    protected override releaseLayers() {
         this.cancelDepthBlurRebake();
-        // Release whoever is awaiting the handover before tearing the app down, otherwise that
-        // promise never settles and the caller's drain loop stays parked on it.
-        this.songSwap.settle(false);
-        this.resizeObserver?.disconnect();
-        this.resizeObserver = null;
-        this.app.stop();
-        this.app.ticker.remove(this.renderFrame);
-        this.sceneCache.destroyAll();
         this.creditsLayer.dispose();
         this.overlay.release();
         this.inkFlash.destroy();
         this.imageTextures.destroy();
-        this.app.destroy({ removeView: true }, { children: true, texture: true });
     }
 }

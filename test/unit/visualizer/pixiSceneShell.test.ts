@@ -3,8 +3,8 @@ import { act, createElement, type ReactElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { motionValue } from 'framer-motion';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_LUMIERE_TUNING } from '@/types';
-import type { AudioBands, Line, Theme } from '@/types';
+import { DEFAULT_LUMIERE_TUNING, DEFAULT_SONNET_TUNING, DEFAULT_TEMPERA_TUNING } from '@/types';
+import type { AudioBands, Line, SmartBeatMode, Theme } from '@/types';
 import type { VisualizerSharedProps } from '@/components/visualizer/definition';
 import type { VisualizerPixiHostOptions } from '@/components/visualizer/pixi/pixiRuntimeHost';
 import type { PixiSceneSong } from '@/components/visualizer/pixi/pixiSceneRuntime';
@@ -17,14 +17,23 @@ import { compileLumiereProgram, type LumiereProgram } from '@/components/visuali
 import { resolveLumiereCompileOptions } from '@/components/visualizer/lumiere/lumiereRuntimeTuning';
 import type { LumierePixiRuntime } from '@/components/visualizer/lumiere/createLumierePixiRuntime';
 import VisualizerLumiere from '@/components/visualizer/lumiere/VisualizerLumiere';
+import { compileSonnetProgram } from '@/components/visualizer/sonnet/sonnetProgram';
+import type { SonnetPixiRuntime, SonnetSongContext } from '@/components/visualizer/sonnet/createSonnetPixiRuntime';
+import VisualizerSonnet from '@/components/visualizer/sonnet/VisualizerSonnet';
+import { compileTemperaProgram } from '@/components/visualizer/tempera/temperaProgram';
+import type { TemperaPixiRuntime, TemperaSongContext } from '@/components/visualizer/tempera/createTemperaPixiRuntime';
+import VisualizerTempera from '@/components/visualizer/tempera/VisualizerTempera';
 
 // test/unit/visualizer/pixiSceneShell.test.ts
-// 花火、绘光共用的 React 外壳（usePixiSceneShell）：交给运行时宿主的重建键与歌、建运行时那一刻转发的输入、
+// 花火、绘光、商籁、凝彩共用的 React 外壳（usePixiSceneShell）：交给运行时宿主的重建键与歌、建运行时那一刻转发的输入、
 // 建好之后按最新值补的那一遍、运行时在位后各输入各推各的、换歌先加载图标、运行时建不出来时的文字兜底。
+// 商籁、凝彩另带外壳的选项：纯音乐编成什么、重建键里再加哪几项、建好之后多推的实时输入、沿用自己原来的字幕字号。
 // 运行时宿主与按需加载的运行时换成替身，只看外壳递出去的是什么。
 
 type HanabiHostOptions = VisualizerPixiHostOptions<HanabiPixiRuntime, PixiSceneSong<HanabiProgram>>;
 type LumiereHostOptions = VisualizerPixiHostOptions<LumierePixiRuntime, PixiSceneSong<LumiereProgram>>;
+type SonnetHostOptions = VisualizerPixiHostOptions<SonnetPixiRuntime, SonnetSongContext>;
+type TemperaHostOptions = VisualizerPixiHostOptions<TemperaPixiRuntime, TemperaSongContext>;
 type CommitInput = { seed: string | number | undefined; lines: Line[]; readyGraceMs?: number };
 
 const stubs = vi.hoisted(() => ({
@@ -32,6 +41,12 @@ const stubs = vi.hoisted(() => ({
     runtimeRef: { current: null as unknown },
     hanabiCreate: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
     lumiereCreate: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+    sonnetCreate: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+    temperaCreate: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+    /** 商籁的 mod 调参与智能动感模式：用例说。 */
+    modulation: {} as Record<string, number>,
+    smartBeatMode: 'off' as SmartBeatMode,
+    colors: vi.fn<(...args: unknown[]) => Promise<string[]>>(),
     icons: vi.fn(async () => undefined),
     commit: null as CommitInput | null,
     /** isInstrumental 由用例说：纯音乐时兜底不显示文字。 */
@@ -48,6 +63,13 @@ vi.mock('@/components/visualizer/pixi/pixiRuntimeHost', () => ({
 }));
 vi.mock('@/components/visualizer/hanabi/createHanabiPixiRuntime', () => ({ HanabiPixiRuntime: { create: stubs.hanabiCreate } }));
 vi.mock('@/components/visualizer/lumiere/createLumierePixiRuntime', () => ({ LumierePixiRuntime: { create: stubs.lumiereCreate } }));
+vi.mock('@/components/visualizer/sonnet/createSonnetPixiRuntime', () => ({ SonnetPixiRuntime: { create: stubs.sonnetCreate } }));
+vi.mock('@/components/visualizer/tempera/createTemperaPixiRuntime', () => ({ TemperaPixiRuntime: { create: stubs.temperaCreate } }));
+vi.mock('@/mods/folium/registries/tunings', () => ({ useFoliumTunings: () => stubs.modulation }));
+vi.mock('@/stores/useVisualizerSettingsStore', () => ({
+    useVisualizerSettingsStore: <T,>(selector: (state: { smartBeat: { mode: SmartBeatMode } }) => T) => selector({ smartBeat: { mode: stubs.smartBeatMode } }),
+}));
+vi.mock('@/utils/colorExtractor', () => ({ extractRepresentativeColors: stubs.colors }));
 vi.mock('@/services/lucideIconResolver', async (importOriginal) => ({
     ...await importOriginal<Record<string, unknown>>(),
     loadLucideIcons: stubs.icons,
@@ -58,10 +80,18 @@ vi.mock('@/components/visualizer/VisualizerShell', () => ({
         createElement('shell', { 'data-paused': String(sharedProps.paused) }, children),
 }));
 vi.mock('@/components/visualizer/VisualizerSubtitleOverlay', () => ({
-    default: (props: { showText?: boolean; activeLine: Line | null; recentCompletedLine: Line | null }) => createElement('subtitles', {
+    default: (props: {
+        showText?: boolean;
+        activeLine: Line | null;
+        recentCompletedLine: Line | null;
+        translationFontSize?: string;
+        upcomingFontSize?: string;
+    }) => createElement('subtitles', {
         'data-show-text': String(props.showText),
         'data-active': props.activeLine?.fullText ?? '',
         'data-recent': props.recentCompletedLine?.fullText ?? '',
+        'data-translation-size': props.translationFontSize ?? '',
+        'data-upcoming-size': props.upcomingFontSize ?? '',
     }),
 }));
 vi.mock('@/components/visualizer/renderQuality/useLyricRenderQuality', () => ({
@@ -120,8 +150,11 @@ const props = (overrides: Partial<VisualizerSharedProps> = {}): VisualizerShared
     ...overrides,
 });
 
-/** 运行时替身：每个入口都是一个记调用的 spy，另按先后记一份名单。 */
-const makeRuntime = (withAudio: boolean) => {
+/**
+ * 运行时替身：每个入口都是一个记调用的 spy，另按先后记一份名单。
+ * 文字编在场景里的样式（商籁、凝彩）没有 setShowText；商籁另有智能节拍开关与 mod 调参两个入口。
+ */
+const makeRuntime = (withAudio: boolean, style: 'shared' | 'sonnet' | 'tempera' = 'shared') => {
     const order: string[] = [];
     const entry = (name: string) => vi.fn(() => {
         order.push(name);
@@ -129,7 +162,7 @@ const makeRuntime = (withAudio: boolean) => {
     const runtime = {
         setTuning: entry('setTuning'),
         setRenderScale: entry('setRenderScale'),
-        setShowText: entry('setShowText'),
+        ...(style === 'shared' ? { setShowText: entry('setShowText') } : {}),
         setStaticMode: entry('setStaticMode'),
         setSongMetadata: entry('setSongMetadata'),
         setPaused: entry('setPaused'),
@@ -137,6 +170,10 @@ const makeRuntime = (withAudio: boolean) => {
         destroy: entry('destroy'),
         swapSong: vi.fn(async () => undefined),
         ...(withAudio ? { setAudioSources: entry('setAudioSources') } : {}),
+        ...(style === 'sonnet' ? {
+            setSmartBeatEnabled: entry('setSmartBeatEnabled'),
+            setModulation: entry('setModulation'),
+        } : {}),
     };
     return { runtime, order };
 };
@@ -170,6 +207,8 @@ afterEach(() => {
     stubs.runtimeRef.current = null;
     stubs.commit = null;
     stubs.instrumental = false;
+    stubs.modulation = {};
+    stubs.smartBeatMode = 'off';
     stubs.qualityOverrides.length = 0;
     stubs.view = { activeLine: null, recentCompletedLine: null, nextLines: [] };
     document.body.replaceChildren();
@@ -458,3 +497,362 @@ describe('绘光的 React 外壳', () => {
         expect(required(fallbackText()).style.fontWeight).toBe('500');
     });
 });
+
+/** 纯音乐时商籁、凝彩编进去的 ♪ 虚拟行：整首六十段，每段八秒；行的 id 各用自己的前缀。 */
+const staffLines = (prefix: string): Line[] => Array.from({ length: 60 }, (_, index) => ({
+    id: `${prefix}-${index}`,
+    startTime: index * 8,
+    endTime: index * 8 + 6,
+    fullText: '♪',
+    words: [],
+    isChorus: false,
+})) as Line[];
+
+describe('商籁的 React 外壳', () => {
+    const tuning = { ...DEFAULT_SONNET_TUNING };
+    const subtitles = () => required(inDocument().querySelector<HTMLElement>('subtitles'));
+    const transparent = { transparent: true } as unknown as VisualizerSharedProps['background'];
+
+    it('运行时宿主：名字、缺省的 seed；重建键多带歌词字号、纹理倍数、抗锯齿挡位、只留文字、背景装饰、静态模式、透明背景', async () => {
+        const currentTime = motionValue(0);
+        const sonnetTuning = { ...DEFAULT_SONNET_TUNING, textureResolution: 1.5, showOnlyText: true };
+        await mount(createElement(VisualizerSonnet, {
+            ...props({ currentTime, isPreviewMode: true, lyricsFontScale: 1.2, staticMode: true }),
+            sonnetTuning,
+            background: transparent,
+        }));
+
+        const options = hostOptions<SonnetHostOptions>();
+        expect(options.label).toBe('Sonnet');
+        // 预览的抗锯齿按「自动」那一档：没开后处理就开。
+        expect(options.rebuildKey).toEqual([
+            currentTime, !DEFAULT_SONNET_TUNING.postProcessEnabled, 1.2, 1.5, 'auto',
+            true, DEFAULT_SONNET_TUNING.showBackgroundDecor, true, true,
+        ]);
+        expect(options.song).toEqual({ seed: 'sonnet', program: compileSonnetProgram([], 'sonnet'), theme });
+        expect(stubs.commit).toMatchObject({ seed: 'sonnet', lines: [], readyGraceMs: 3000 });
+        expect(stubs.qualityOverrides).toEqual([sonnetTuning.render]);
+        expect(stubs.icons).not.toHaveBeenCalled();
+
+        // 非预览：抗锯齿跟随画质档，进重建键的是挡位本身（场景上的滤镜按它挑多重采样，布尔的开关分不出「自动」）。
+        await render(createElement(VisualizerSonnet, {
+            ...props({ currentTime, lyricsFontScale: 1.2, staticMode: true }),
+            sonnetTuning,
+            background: transparent,
+        }));
+        expect(hostOptions<SonnetHostOptions>().rebuildKey.slice(0, 5)).toEqual([currentTime, true, 1.2, 1.5, 'on']);
+    });
+
+    it('建运行时：递出去的是这一刻的节拍开关、mod 调参和歌的音频输入；建好后 tuning、暂停、片尾信息按最新的补，节拍开关与调参各推一次', async () => {
+        const currentTime = motionValue(0);
+        const audioPower = motionValue(0.5);
+        const audioBands = bands(0.25);
+        stubs.modulation = { intensity: 1.2 };
+        stubs.smartBeatMode = 'on';
+        await mount(createElement(VisualizerSonnet, {
+            ...props({ currentTime, audioPower, audioBands, isPreviewMode: true, lyricsFontScale: 1.3, staticMode: true }),
+            sonnetTuning: tuning,
+            background: transparent,
+        }));
+        const options = hostOptions<SonnetHostOptions>();
+        const fake = makeRuntime(false, 'sonnet');
+        let finish: (runtime: unknown) => void = () => { };
+        stubs.sonnetCreate.mockImplementationOnce(() => new Promise((resolve) => {
+            finish = resolve;
+        }));
+        const host = document.createElement('div');
+        const signal = new AbortController().signal;
+        const pending = options.create(host, options.song, signal);
+        await vi.waitFor(() => expect(stubs.sonnetCreate).toHaveBeenCalledTimes(1));
+        // 运行时还在建，输入已经变了。
+        const later = { ...DEFAULT_SONNET_TUNING, showGuide: false };
+        await render(createElement(VisualizerSonnet, {
+            ...props({ currentTime, audioPower, audioBands, paused: true, songTitle: '夜曲' }),
+            sonnetTuning: later,
+            background: transparent,
+        }));
+        finish(fake.runtime);
+
+        expect(await pending).toBe(fake.runtime);
+        expect(stubs.sonnetCreate).toHaveBeenCalledWith({
+            host,
+            song: options.song,
+            tuning,
+            currentTime,
+            audioPower,
+            audioBands,
+            lyricsFontScale: 1.3,
+            staticMode: true,
+            transparentBackground: true,
+            smartBeatEnabled: true,
+            antialias: true,
+            antialiasMode: 'auto',
+            modulation: { intensity: 1.2 },
+            renderScale: 1,
+            paused: false,
+            songTitle: undefined,
+            songArtist: undefined,
+            songAlbum: undefined,
+            signal,
+        });
+        expect(fake.order).toEqual(['setSongMetadata', 'setTuning', 'setRenderScale', 'setStaticMode', 'setSmartBeatEnabled', 'setModulation', 'setPaused']);
+        expect(fake.runtime.setTuning).toHaveBeenCalledWith(later);
+        expect(fake.runtime.setSongMetadata).toHaveBeenCalledWith({ title: '夜曲', artist: undefined, album: undefined });
+        expect(fake.runtime.setPaused).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setModulation).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setModulation).toHaveBeenCalledWith({ intensity: 1.2 });
+    });
+
+    it('建运行时的那一段里节拍开关和 mod 调参变了：建好之后只推最新的那一组，不被开始创建时闭包里的旧值回写', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerSonnet, { ...props({ currentTime, isPreviewMode: true }), sonnetTuning: tuning }));
+        const options = hostOptions<SonnetHostOptions>();
+        const fake = makeRuntime(false, 'sonnet');
+        let finish: (runtime: unknown) => void = () => { };
+        stubs.sonnetCreate.mockImplementationOnce(() => new Promise((resolve) => {
+            finish = resolve;
+        }));
+        const pending = options.create(document.createElement('div'), options.song, new AbortController().signal);
+        await vi.waitFor(() => expect(stubs.sonnetCreate).toHaveBeenCalledTimes(1));
+
+        // 运行时还在建：这一回渲染里节拍开关打开、调参换成另一张表。运行时还没在位，这时什么都不推。
+        const latest = { intensity: 0.6, drift: 2 };
+        stubs.smartBeatMode = 'on';
+        stubs.modulation = latest;
+        await render(createElement(VisualizerSonnet, { ...props({ currentTime, isPreviewMode: true }), sonnetTuning: tuning }));
+        expect(fake.runtime.setSmartBeatEnabled).not.toHaveBeenCalled();
+        expect(fake.runtime.setModulation).not.toHaveBeenCalled();
+
+        finish(fake.runtime);
+        expect(await pending).toBe(fake.runtime);
+
+        // 各推一次，推的是最新的；开始创建时那一组（关、空表）没有跟着建好的运行时回来。
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setModulation).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setModulation).toHaveBeenCalledWith(latest);
+    });
+
+    it('运行时在位后：节拍开关变了连 mod 调参一起重推，调参变了连节拍开关一起重推；tuning、片尾信息、暂停各推各的', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerSonnet, { ...props({ currentTime }), sonnetTuning: tuning }));
+        const fake = makeRuntime(false, 'sonnet');
+        stubs.runtimeRef.current = fake.runtime;
+        const later = { ...DEFAULT_SONNET_TUNING, showGuide: false };
+
+        await render(createElement(VisualizerSonnet, { ...props({ currentTime, paused: true, songTitle: '夜曲' }), sonnetTuning: later }));
+
+        expect(fake.runtime.setTuning).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setTuning).toHaveBeenCalledWith(later);
+        expect(fake.runtime.setSongMetadata).toHaveBeenCalledWith({ title: '夜曲', artist: undefined, album: undefined });
+        expect(fake.runtime.setPaused).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setSmartBeatEnabled).not.toHaveBeenCalled();
+        expect(fake.runtime.setModulation).not.toHaveBeenCalled();
+
+        stubs.smartBeatMode = 'on';
+        await render(createElement(VisualizerSonnet, { ...props({ currentTime, paused: true, songTitle: '夜曲' }), sonnetTuning: later }));
+
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setModulation).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setModulation).toHaveBeenCalledWith({});
+
+        stubs.modulation = { intensity: 1.2 };
+        await render(createElement(VisualizerSonnet, { ...props({ currentTime, paused: true, songTitle: '夜曲' }), sonnetTuning: later }));
+
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledTimes(2);
+        expect(fake.runtime.setModulation).toHaveBeenLastCalledWith({ intensity: 1.2 });
+        // 两样都不换歌、不重建运行时。
+        expect(hostOptions<SonnetHostOptions>().song.seed).toBe('sonnet');
+        expect(hostOptions<SonnetHostOptions>().rebuildKey.at(-1)).toBe(false);
+    });
+
+    it('纯音乐：整首编成 ♪ 虚拟行，构图照常换，不出兜底；关了文字不编 ♪；兜底 600 字重，字幕层沿用商籁自己的两组字号', async () => {
+        stubs.instrumental = true;
+        await mount(createElement(VisualizerSonnet, { ...props({ lyricsFontScale: 2 }), sonnetTuning: tuning }));
+
+        const instrumental = hostOptions<SonnetHostOptions>().song.program;
+        expect(instrumental).toEqual(compileSonnetProgram(staffLines('virtual-staff'), 'sonnet'));
+        expect(instrumental.paragraphs.length).toBeGreaterThan(0);
+        expect(fallbackText()).toBeNull();
+
+        stubs.instrumental = false;
+        await render(createElement(VisualizerSonnet, { ...props({ lyricsFontScale: 2 }), sonnetTuning: tuning }));
+        expect(hostOptions<SonnetHostOptions>().song.program).toEqual(compileSonnetProgram([], 'sonnet'));
+        expect(required(fallbackText()).textContent).toBe('t:ui.waitingForMusic');
+        expect(required(fallbackText()).style.fontWeight).toBe('600');
+        expect(required(fallbackText()).style.fontSize).toBe('clamp(2rem, 10.8vw, 5.6rem)');
+        expect(subtitles().dataset.translationSize).toBe('clamp(2.1rem, 4.4vw, 2.5rem)');
+        expect(subtitles().dataset.upcomingSize).toBe('clamp(1.8rem, 3.6vw, 2.1rem)');
+
+        await render(createElement(VisualizerSonnet, { ...props({ lyricsFontScale: 2, showText: false }), sonnetTuning: tuning }));
+        expect(required(fallbackText()).textContent).toBe('');
+    });
+
+    it('换歌与销毁：原样交给运行时（商籁的主题图标由运行时在换歌时自己加载）', async () => {
+        await mount(createElement(VisualizerSonnet, { ...props(), sonnetTuning: tuning }));
+        const options = hostOptions<SonnetHostOptions>();
+        const fake = makeRuntime(false, 'sonnet');
+        const song: SonnetSongContext = { seed: 'next', program: compileSonnetProgram([], 'next'), theme: { ...theme, lyricsIcons: ['Dog'] } as Theme };
+        const signal = new AbortController().signal;
+
+        await options.swap(fake.runtime as unknown as SonnetPixiRuntime, song, signal);
+
+        expect(stubs.icons).not.toHaveBeenCalled();
+        expect(fake.runtime.swapSong).toHaveBeenCalledWith(song, signal);
+        options.destroy(fake.runtime as unknown as SonnetPixiRuntime);
+        expect(fake.runtime.destroy).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('凝彩的 React 外壳', () => {
+    const subtitles = () => required(inDocument().querySelector<HTMLElement>('subtitles'));
+    const temperaProgram = (seed: string) => compileTemperaProgram([], seed, { wholeLineLyrics: DEFAULT_TEMPERA_TUNING.wholeLineLyrics });
+
+    it('运行时宿主：名字、缺省的 seed；重建键多带图片层的 blob、歌词字号、静态模式，blob 的图换不换渲染都不动；歌带上封面色', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerTempera, { ...props({ currentTime, isPreviewMode: true, lyricsFontScale: 1.2, staticMode: true }) }));
+
+        const options = hostOptions<TemperaHostOptions>();
+        expect(options.label).toBe('Tempera');
+        expect(options.rebuildKey).toEqual([currentTime, !DEFAULT_TEMPERA_TUNING.postProcessEnabled, new Map(), 1.2, true]);
+        expect(options.song).toEqual({ seed: 'tempera', program: temperaProgram('tempera'), theme, coverColors: [] });
+        expect(stubs.commit).toMatchObject({ seed: 'tempera', lines: [], readyGraceMs: 3000 });
+        const blobs = options.rebuildKey[2];
+        // 画质档取的是凝彩自己 tuning 里的覆盖，每次渲染都问一遍。
+        expect(stubs.qualityOverrides).toEqual([DEFAULT_TEMPERA_TUNING.render, DEFAULT_TEMPERA_TUNING.render]);
+
+        await render(createElement(VisualizerTempera, { ...props({ currentTime, isPreviewMode: true, lyricsFontScale: 1.2, staticMode: true, paused: true }) }));
+
+        expect(hostOptions<TemperaHostOptions>().rebuildKey[2]).toBe(blobs);
+    });
+
+    it('封面色只进渐变配色：解析出来的时候歌已经换了身份，经换歌（同一个 seed）就地接过去；别的配色不解封面', async () => {
+        const gradient = { ...DEFAULT_TEMPERA_TUNING, colorMode: 'gradient' as const };
+        const coverUrl = 'https://example.test/cover.jpg';
+        let finish: () => void = () => { };
+        stubs.colors.mockImplementationOnce(async () => {
+            await new Promise<void>((resolve) => {
+                finish = resolve;
+            });
+            return ['#111111', '#222222'];
+        });
+        await mount(createElement(VisualizerTempera, { ...props({ coverUrl }), temperaTuning: gradient }));
+        const before = hostOptions<TemperaHostOptions>().song;
+        expect(before.coverColors).toEqual([]);
+        expect(stubs.colors).toHaveBeenCalledWith(coverUrl, 5);
+
+        await act(async () => {
+            finish();
+        });
+
+        const after = hostOptions<TemperaHostOptions>().song;
+        // 歌换了身份（外壳把它当换歌交给运行时），seed 不变：运行时就地替换。
+        expect(after).not.toBe(before);
+        expect(after.seed).toBe(before.seed);
+        expect(after.program).toBe(before.program);
+        expect(after.coverColors).toEqual(['#111111', '#222222']);
+
+        expect(hostOptions<TemperaHostOptions>().rebuildKey.at(-1)).toBe(false);
+        stubs.colors.mockClear();
+        await render(createElement(VisualizerTempera, { ...props({ coverUrl }) }));
+        expect(stubs.colors).not.toHaveBeenCalled();
+        expect(hostOptions<TemperaHostOptions>().song.coverColors).toEqual([]);
+    });
+
+    it('建运行时：递出去的是建这一刻的歌词字号、静态模式和图片层的 blob；建好后按序补一遍', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerTempera, {
+            ...props({ currentTime, isPreviewMode: true, lyricsFontScale: 1.3, staticMode: true, songAlbum: '专辑' }),
+        }));
+        const options = hostOptions<TemperaHostOptions>();
+        const fake = makeRuntime(false, 'tempera');
+        stubs.temperaCreate.mockResolvedValue(fake.runtime);
+        const host = document.createElement('div');
+        const signal = new AbortController().signal;
+
+        const created = await options.create(host, options.song, signal);
+
+        expect(created).toBe(fake.runtime);
+        expect(stubs.colors).not.toHaveBeenCalled();
+        expect(stubs.temperaCreate).toHaveBeenCalledWith({
+            host,
+            song: options.song,
+            tuning: DEFAULT_TEMPERA_TUNING,
+            currentTime,
+            lyricsFontScale: 1.3,
+            staticMode: true,
+            imageBlobs: options.rebuildKey[2],
+            renderScale: 1,
+            // 预览按「自动」那一档：凝彩默认开着后处理，画布 MSAA 就不开。
+            antialias: !DEFAULT_TEMPERA_TUNING.postProcessEnabled,
+            paused: false,
+            songTitle: undefined,
+            songArtist: undefined,
+            songAlbum: '专辑',
+            signal,
+        });
+        expect(fake.order).toEqual(['setSongMetadata', 'setTuning', 'setRenderScale', 'setStaticMode', 'setPaused']);
+        expect(fake.runtime.setSongMetadata).toHaveBeenCalledWith({ title: undefined, artist: undefined, album: '专辑' });
+    });
+
+    it('运行时在位后：tuning、片尾信息、暂停各推各的，歌和重建键不动', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerTempera, { ...props({ currentTime }) }));
+        const song = hostOptions<TemperaHostOptions>().song;
+        const fake = makeRuntime(false, 'tempera');
+        stubs.runtimeRef.current = fake.runtime;
+        const later = { ...DEFAULT_TEMPERA_TUNING, inkDepth: 0.5 };
+
+        await render(createElement(VisualizerTempera, { ...props({ currentTime, paused: true, songTitle: '夜曲' }), temperaTuning: later }));
+
+        // tuning 就地推给运行时，不重编译、不重建。
+        expect(fake.runtime.setTuning).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setTuning).toHaveBeenCalledWith(later);
+        expect(fake.runtime.setSongMetadata).toHaveBeenCalledWith({ title: '夜曲', artist: undefined, album: undefined });
+        expect(fake.runtime.setPaused).toHaveBeenCalledWith(true);
+        expect(hostOptions<TemperaHostOptions>().song).toBe(song);
+        expect(hostOptions<TemperaHostOptions>().rebuildKey.slice(3)).toEqual([1, false]);
+    });
+
+    it('纯音乐：整首编成 ♪ 虚拟行，不出兜底；关了文字不编 ♪；兜底 600 字重，字幕层沿用凝彩自己的两组字号', async () => {
+        stubs.instrumental = true;
+        await mount(createElement(VisualizerTempera, { ...props({ lyricsFontScale: 2 }) }));
+
+        const instrumental = hostOptions<TemperaHostOptions>().song.program;
+        expect(instrumental).toEqual(compileTemperaProgram(staffLines('virtual-block'), 'tempera', { wholeLineLyrics: DEFAULT_TEMPERA_TUNING.wholeLineLyrics }));
+        expect(instrumental.paragraphs.length).toBeGreaterThan(0);
+        expect(fallbackText()).toBeNull();
+
+        stubs.instrumental = false;
+        await render(createElement(VisualizerTempera, { ...props({ lyricsFontScale: 2 }) }));
+        expect(hostOptions<TemperaHostOptions>().song.program).toEqual(temperaProgram('tempera'));
+        expect(required(fallbackText()).textContent).toBe('t:ui.waitingForMusic');
+        expect(required(fallbackText()).style.fontWeight).toBe('600');
+        expect(required(fallbackText()).style.fontSize).toBe('clamp(2rem, 10.8vw, 5.6rem)');
+        expect(subtitles().dataset.translationSize).toBe('clamp(2.1rem, 4.4vw, 2.5rem)');
+        expect(subtitles().dataset.upcomingSize).toBe('clamp(1.8rem, 3.6vw, 2.1rem)');
+
+        await render(createElement(VisualizerTempera, { ...props({ lyricsFontScale: 2, showText: false }) }));
+        expect(required(fallbackText()).textContent).toBe('');
+    });
+
+    it('换歌与销毁：原样交给运行时', async () => {
+        await mount(createElement(VisualizerTempera, { ...props() }));
+        const options = hostOptions<TemperaHostOptions>();
+        const fake = makeRuntime(false, 'tempera');
+        const song: TemperaSongContext = { seed: 'next', program: temperaProgram('next'), theme, coverColors: ['#333333'] };
+        const signal = new AbortController().signal;
+
+        await options.swap(fake.runtime as unknown as TemperaPixiRuntime, song, signal);
+
+        expect(stubs.icons).not.toHaveBeenCalled();
+        expect(fake.runtime.swapSong).toHaveBeenCalledWith(song, signal);
+        options.destroy(fake.runtime as unknown as TemperaPixiRuntime);
+        expect(fake.runtime.destroy).toHaveBeenCalledTimes(1);
+    });
+});
+
+

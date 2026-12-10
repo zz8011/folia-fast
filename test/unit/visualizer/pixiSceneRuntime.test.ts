@@ -9,6 +9,7 @@ import type { loadPixi } from '@/components/visualizer/pixi/loadPixi';
 // test/unit/visualizer/pixiSceneRuntime.test.ts
 // 段落场景运行时的公共骨架：Pixi 应用怎么建、第一帧分几步装上、暂停守卫、跟随宿主尺寸与防抖重建、换歌的两帧交接，
 // 以及 destroy 的清理顺序与幂等。用一个最小的探针子类接上真的场景缓存与交接状态机，Pixi 应用换成按先后记事的替身。
+// 样式接进来要用的钩子也在这里钉：第一帧之前先读样式自己的东西、交接备场景的钩子与片尾卡的交接、尺寸变了之后场景怎么跟上。
 
 type PixiModule = Awaited<ReturnType<typeof loadPixi>>;
 
@@ -31,6 +32,8 @@ const required = <T>(value: T | null | undefined): T => {
 
 /** 运行时与替身应用做过的事，按先后记。 */
 const trace: string[] = [];
+/** 片尾卡作废时递进来的备好条目：直接替换是 null / 没带参数，两帧交接带备好的那一个。 */
+const handed: (ProbeEntry | null | undefined)[] = [];
 const note = (entry: string) => {
     trace.push(entry);
 };
@@ -117,10 +120,13 @@ const songB: ProbeSong = { seed: 'b', theme: themeB, program: { paragraphs: [{ s
 /** 接上骨架的最小运行时：场景就是一个带 holder 的记录项，帧回调只推交接状态机。 */
 class ProbeRuntime extends PixiSceneRuntime<ProbeOptions, ProbeEntry> {
     frames = 0;
+    /** 第一帧之前要读的东西：用例换成还没完成的 promise 来控制取消与出错。 */
+    assets: Promise<void> = Promise.resolve();
     protected sceneLayer = new FakeSceneLayer() as unknown as Container;
     protected credits = {
-        invalidate: () => {
+        invalidate: (staged?: ProbeEntry | null) => {
             note('credits.invalidate');
+            handed.push(staged);
         },
     };
 
@@ -130,6 +136,15 @@ class ProbeRuntime extends PixiSceneRuntime<ProbeOptions, ProbeEntry> {
 
     protected resolveResolution(devicePixelRatio: number, scale: LyricRenderScale) {
         return devicePixelRatio * scale;
+    }
+    protected override async loadAssets() {
+        note('load');
+        return this.assets;
+    }
+    /** 交接备场景的钩子：凝彩在这里连片尾卡一起备。 */
+    protected override stageEntry(song: ProbeSong, index: number) {
+        note(`stage:${String(song.seed)}:${index}`);
+        return super.stageEntry(song, index);
     }
     protected buildEntry(song: ProbeSong, index: number): ProbeEntry {
         note(`build:${String(song.seed)}:${index}`);
@@ -154,6 +169,10 @@ class ProbeRuntime extends PixiSceneRuntime<ProbeOptions, ProbeEntry> {
     }
     protected releaseLayers() {
         note('release');
+    }
+    protected override afterResized() {
+        note('afterResized');
+        super.afterResized();
     }
     protected renderFrame = () => {
         this.frames += 1;
@@ -203,6 +222,11 @@ class ProbeRuntime extends PixiSceneRuntime<ProbeOptions, ProbeEntry> {
     }
 }
 
+/** 场景在 onResized 里已经清掉的样式（凝彩、商籁）：尺寸变了之后什么都不排。 */
+class ImmediateProbeRuntime extends ProbeRuntime {
+    protected override afterResized() { }
+}
+
 /** 量得出尺寸的宿主：jsdom 的 clientWidth / clientHeight 永远是 0，这里直接写死。 */
 const sizedHost = (width: number, height: number) => {
     const host = document.body.appendChild(document.createElement('div'));
@@ -215,7 +239,7 @@ const resizeHost = (host: HTMLDivElement, width: number, height: number) => {
 };
 
 const runtimes: ProbeRuntime[] = [];
-const makeRuntime = (overrides: Partial<ProbeOptions> = {}) => {
+const makeRuntime = (overrides: Partial<ProbeOptions> = {}, RuntimeClass: typeof ProbeRuntime = ProbeRuntime) => {
     const fake = makeApp();
     const options: ProbeOptions = {
         host: sizedHost(800, 450),
@@ -229,13 +253,14 @@ const makeRuntime = (overrides: Partial<ProbeOptions> = {}) => {
         currentTime: motionValue(0),
         ...overrides,
     };
-    const runtime = new ProbeRuntime(options, fake.app);
+    const runtime = new RuntimeClass(options, fake.app);
     runtimes.push(runtime);
     return { runtime, fake, options };
 };
 
 beforeEach(() => {
     trace.length = 0;
+    handed.length = 0;
     observers.length = 0;
     vi.clearAllMocks();
     vi.stubGlobal('ResizeObserver', FakeObserver);
@@ -252,9 +277,9 @@ afterEach(() => {
 });
 
 describe('createPixiStageApp', () => {
-    const makeModule = (rendererType: number) => {
+    const makeModule = (rendererType: number, initImpl: () => Promise<void> = async () => undefined) => {
         const webgl = 1;
-        const init = vi.fn(async () => undefined);
+        const init = vi.fn(initImpl);
         const destroy = vi.fn();
         return {
             init,
@@ -280,7 +305,8 @@ describe('createPixiStageApp', () => {
         await createPixiStageApp('Probe', { host: document.createElement('div'), paused: true, renderScale: 1.5, antialias: true, signal }, resolve);
 
         expect(stubs.makeContext).toHaveBeenCalledWith(module, { backgroundAlpha: 0, antialias: true, powerPreference: 'high-performance' }, signal);
-        expect(resolve).toHaveBeenCalledWith(2, 1.5);
+        // 视口（有下限的画布尺寸）一并交给样式的算法：凝彩、商籁要按它吸附纹理池的档位。
+        expect(resolve).toHaveBeenCalledWith(2, 1.5, { width: 320, height: 240 });
         expect(init).toHaveBeenCalledWith({
             width: 320,
             height: 240,
@@ -297,6 +323,23 @@ describe('createPixiStageApp', () => {
         });
     });
 
+    it('样式要在建上下文时才定得下的选项（凝彩的后缓冲）：交给建上下文的和交给 Pixi init 的是同一份', async () => {
+        const { module, init } = makeModule(1);
+        stubs.loadPixi.mockResolvedValue(module);
+        stubs.makeContext.mockResolvedValue({ canvas: 'made-canvas', context: 'made-context' });
+
+        await createPixiStageApp(
+            'Probe',
+            { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false },
+            () => 1,
+            { useBackBuffer: true },
+        );
+
+        const contextOptions = { backgroundAlpha: 0, antialias: false, powerPreference: 'high-performance', useBackBuffer: true };
+        expect(stubs.makeContext).toHaveBeenCalledWith(module, contextOptions, undefined);
+        expect(init).toHaveBeenCalledWith(expect.objectContaining({ ...contextOptions, canvas: 'made-canvas', context: 'made-context' }));
+    });
+
     it('渲染器不是 WebGL：放掉画布并抛错', async () => {
         const { module, destroy } = makeModule(99);
         stubs.loadPixi.mockResolvedValue(module);
@@ -307,6 +350,35 @@ describe('createPixiStageApp', () => {
         ).rejects.toThrow('Probe requires WebGL');
         expect(destroy).toHaveBeenCalledWith({ removeView: true });
     });
+
+    it('Pixi 接不住先建好的上下文（app.init 抛错）：显式丢掉这份 WebGL 上下文，再把错原样抛出去', async () => {
+        const { module } = makeModule(1, async () => {
+            throw new Error('init failed');
+        });
+        stubs.loadPixi.mockResolvedValue(module);
+        const loseContext = vi.fn();
+        const getExtension = vi.fn(() => ({ loseContext }));
+        stubs.makeContext.mockResolvedValue({ canvas: 'made-canvas', context: { getExtension } });
+
+        await expect(
+            createPixiStageApp('Probe', { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false }, () => 1),
+        ).rejects.toThrow('init failed');
+
+        expect(getExtension).toHaveBeenCalledWith('WEBGL_lose_context');
+        expect(loseContext).toHaveBeenCalledTimes(1);
+    });
+
+    it('上下文是 Pixi 自己建的（这里没交出上下文）而 app.init 抛错：没有要丢的，只把错抛出去', async () => {
+        const { module } = makeModule(1, async () => {
+            throw new Error('init failed');
+        });
+        stubs.loadPixi.mockResolvedValue(module);
+        stubs.makeContext.mockResolvedValue({});
+
+        await expect(
+            createPixiStageApp('Probe', { host: document.createElement('div'), paused: false, renderScale: 1, antialias: false }, () => 1),
+        ).rejects.toThrow('init failed');
+    });
 });
 
 describe('PixiSceneRuntime 的第一帧', () => {
@@ -316,7 +388,8 @@ describe('PixiSceneRuntime 的第一帧', () => {
 
         await runtime.start();
 
-        expect(trace).toEqual(['resized', 'link', 'ticker.add', 'render', 'app.start']);
+        // 先读完样式自己的东西（凝彩的图片纹理），再量尺寸、画第一帧、链接着色器程序。
+        expect(trace).toEqual(['load', 'resized', 'link', 'ticker.add', 'render', 'app.start']);
         expect(host.contains(fake.canvas)).toBe(true);
         expect(fake.canvas.style.width).toBe('100%');
         expect(fake.canvas.style.height).toBe('100%');
@@ -333,7 +406,7 @@ describe('PixiSceneRuntime 的第一帧', () => {
 
         await runtime.start();
 
-        expect(trace).toEqual(['resized', 'link', 'ticker.add', 'render']);
+        expect(trace).toEqual(['load', 'resized', 'link', 'ticker.add', 'render']);
         expect(fake.start).not.toHaveBeenCalled();
     });
 
@@ -385,6 +458,64 @@ describe('PixiSceneRuntime 的第一帧', () => {
         await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
         expect(fake.canvas.isConnected).toBe(false);
         expect(fake.ticker.add).not.toHaveBeenCalled();
+    });
+
+    it('等第一拍的时候运行时已经被销毁（没有经信号）：不再往下装，以 AbortError 拒绝', async () => {
+        const { runtime, fake } = makeRuntime();
+        const pending = runtime.start();
+
+        runtime.destroy();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+
+        expect(runtime.frames).toBe(0);
+        expect(stubs.link).not.toHaveBeenCalled();
+        expect(fake.canvas.isConnected).toBe(false);
+        expect(observers).toHaveLength(0);
+    });
+
+    it('第一帧那几步自己出了错：运行时照样收干净，画布不放上页面，再把错抛出去', async () => {
+        const { runtime, fake } = makeRuntime();
+        stubs.link.mockRejectedValue(new Error('link failed'));
+
+        await expect(runtime.start()).rejects.toThrow('link failed');
+
+        expect(fake.canvas.isConnected).toBe(false);
+        expect(fake.ticker.add).not.toHaveBeenCalled();
+        expect(observers).toHaveLength(0);
+        expect(trace).toEqual(['load', 'resized', 'app.stop', 'ticker.remove', 'release', 'app.destroy']);
+    });
+
+    it('读样式自己的东西时被取消：还没量尺寸就停手，以 AbortError 拒绝，销毁之后什么都没装', async () => {
+        const controller = new AbortController();
+        const { runtime, fake } = makeRuntime({ signal: controller.signal });
+        let finishLoading: () => void = () => { };
+        runtime.assets = new Promise<void>((resolve) => {
+            finishLoading = resolve;
+        });
+        const pending = runtime.start();
+        await Promise.resolve();
+        controller.abort();
+        finishLoading();
+
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Probe runtime creation was cancelled' });
+
+        expect(trace).toEqual(['load', 'app.stop', 'ticker.remove', 'release', 'app.destroy']);
+        expect(fake.renderer.resize).not.toHaveBeenCalled();
+        expect(stubs.link).not.toHaveBeenCalled();
+        expect(fake.canvas.isConnected).toBe(false);
+    });
+
+    it('读样式自己的东西出了错：原样重抛，运行时收干净，什么都没装', async () => {
+        const { runtime, fake } = makeRuntime();
+        runtime.assets = Promise.reject(new Error('image decode failed'));
+
+        await expect(runtime.start()).rejects.toThrow('image decode failed');
+
+        expect(trace).toEqual(['load', 'app.stop', 'ticker.remove', 'release', 'app.destroy']);
+        expect(fake.renderer.resize).not.toHaveBeenCalled();
+        expect(stubs.link).not.toHaveBeenCalled();
+        expect(fake.canvas.isConnected).toBe(false);
+        expect(observers).toHaveLength(0);
     });
 });
 
@@ -468,6 +599,23 @@ describe('PixiSceneRuntime 的暂停、尺寸与倍率', () => {
         expect(fake.renderer.render).toHaveBeenCalledTimes(1);
     });
 
+    it('场景在 onResized 里已经清掉的样式把 afterResized 覆写成空：尺寸变了只重画，不排防抖重建', async () => {
+        const host = sizedHost(800, 450);
+        const { runtime, fake } = makeRuntime({ host, paused: true }, ImmediateProbeRuntime);
+        await runtime.start();
+        runtime.acknowledgeRebuild();
+        trace.length = 0;
+        vi.useFakeTimers();
+
+        resizeHost(host, 1000, 500);
+        required(observers.at(0)).callback();
+        vi.advanceTimersByTime(1000);
+
+        expect(fake.renderer.resize).toHaveBeenLastCalledWith(1000, 500, 2);
+        expect(trace.filter((entry) => entry === 'afterResized')).toHaveLength(0);
+        expect(runtime.rebuildPending()).toBe(false);
+    });
+
     it('就地换分辨率倍率：渲染器立刻按新倍率跟上，场景防抖重建；没装好时只记下，装的时候按它来', async () => {
         const host = sizedHost(800, 450);
         const { runtime, fake, options } = makeRuntime({ host, paused: true });
@@ -508,6 +656,10 @@ describe('PixiSceneRuntime 换歌', () => {
         expect(staged.fake.visible).toBe(false);
         expect(staged.fake.parent).not.toBeNull();
 
+        // 备场景走的是 stageEntry 钩子（凝彩在这里连片尾卡一起备）；旧歌还在画，片尾卡还没动。
+        expect(trace).toContain('stage:b:1');
+        expect(handed).toEqual([]);
+
         runtime.frame();
         await handover;
 
@@ -515,6 +667,9 @@ describe('PixiSceneRuntime 换歌', () => {
         expect(options.song).toBe(songB);
         expect(runtime.cachedScenes()).toBe(1);
         expect(runtime.warm(1)).toBe(staged);
+        // 收进缓存的时候亮出来；递给片尾卡的就是这一个（已经亮了、已经在缓存里）。
+        expect(staged.fake.visible).toBe(true);
+        expect(handed).toEqual([staged]);
         expect(trace.slice(-2)).toEqual(['credits.invalidate', 'overlay']);
         // 旧歌的场景换下了：之后一帧销毁一个。
         expect(runtime.hasRetiredScenes()).toBe(true);
@@ -534,8 +689,28 @@ describe('PixiSceneRuntime 换歌', () => {
         await runtime.swapSong(retuned);
 
         expect(trace).toEqual(['destroy:0', 'credits.invalidate', 'overlay']);
+        // 没有备好的：片尾卡手里那张直接作废，自己重画。
+        expect(handed).toHaveLength(1);
+        expect(handed.at(0)).toBeNull();
         expect(options.song).toBe(retuned);
         expect(runtime.cachedScenes()).toBe(0);
+    });
+
+    it('换歌主题没变（同一个主题下换了歌）：片尾卡照旧作废，画框不重画', async () => {
+        const { runtime, options } = makeRuntime();
+        await runtime.start();
+        runtime.warm(0);
+        trace.length = 0;
+        const sameTheme: ProbeSong = { ...songB, theme: themeA };
+
+        const handover = runtime.swapSong(sameTheme);
+        runtime.frame();
+        runtime.frame();
+        await handover;
+
+        expect(options.song).toBe(sameTheme);
+        expect(trace.filter((entry) => entry === 'credits.invalidate')).toHaveLength(1);
+        expect(trace).not.toContain('overlay');
     });
 
     it('暂停中换歌：ticker 停着、没有帧来推进交接，所以直接替换并补画一帧', async () => {

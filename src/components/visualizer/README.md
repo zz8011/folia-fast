@@ -145,6 +145,13 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 `Line.fullText` 用于整句布局，`Line.words` 是 timing 真源；两者不保证简单拼接完全相等。重复词、空格、CJK 和标点不要用字符串搜索重新猜时间范围。
 
+### Pixi 段落场景骨架（`pixi/`）
+
+按段落缓存场景、换歌就地交接的 Pixi 样式（花火、绘光、凝彩、商籁）不各写一遍宿主控制流：外壳和运行时各搭在一段公共骨架上，样式自己的 `Visualizer*.tsx` / `create*PixiRuntime.ts` 里只剩建场景、每帧和图层。换一个样式接进来时照着它们：子类 `extends PixiSceneRuntime`，React 外壳调 `usePixiSceneShell`；样式之间不同的地方写成骨架的钩子或外壳的选项，不在骨架里按样式分支。
+
+- `pixi/usePixiSceneShell.tsx`：React 外壳（`usePixiSceneShell`）。挂共享 shell 与字幕层，用 `useVisualizerSongCommit` 取真正在画的那首歌并编译成程序，经 `pixi/pixiRuntimeHost.ts` 的 `useVisualizerPixiHost` 建运行时。rebuildKey 只放建 WebGL 上下文时才定得下的输入；歌、tuning、分辨率、暂停、静态模式都就地推给运行时。运行时建不出来时显示文字兜底。把文字、歌词字号、静态模式编进场景的样式（凝彩、商籁）走外壳的选项：纯音乐编成什么（`compileInstrumental`）、重建键里再加哪几项（`rebuildKey`）、字幕层用哪两组字号（`subtitleFontSizes`）、建好之后多推的实时输入（`push`）
+- `pixi/pixiSceneRuntime.ts`：运行时骨架（`PixiSceneRuntime`）。`createPixiStageApp` 先建 WebGL 上下文再交给 Pixi；基类管第一帧的几步（画出来之后画布才放上页面，中途取消或出错就整个销毁）、跟随宿主尺寸、暂停 / 继续、防抖重建、按段落的场景缓存（`pixiSceneCache.ts`，当前段 ±1）和两帧换歌交接（`pixiSongSwap.ts`）。每帧画什么、场景怎么建怎么销毁、不进场景的图层什么时候重画，是子类实现的抽象成员；带缺省实现的钩子：第一帧之前先读样式自己的东西（`loadAssets`，凝彩的图片纹理、商籁的主题图标）、交接时连同别的东西一起备（`stageEntry`，凝彩连片尾卡一起备，提交时经 `credits.invalidate(staged)` 装上去）、尺寸变了之后场景怎么跟上（`afterResized`，缺省防抖重建；场景在 `onResized` 里已经清掉的样式覆写成空）
+
 ## Mode-specific navigation
 
 ### Still
@@ -206,13 +213,13 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 ### Sonnet
 
-`sonnet/VisualizerSonnet.tsx` 负责 React shell/subtitle，`createSonnetPixiRuntime.ts` 创建 Pixi runtime（只管生命周期、段落场景缓存、换歌溶解和每帧调度；shot 逐帧姿态 `sonnetShotFrame.ts`、场景转场选择 `sonnetSceneFrame.ts`、画框 `sonnetFrameOverlay.ts`、片尾模糊 `sonnetOutroBlur.ts`、主题图标纹理 `sonnetIconTextures.ts`）；其余 `sonnet*` 文件按 scene builder、shot flow、glyph/typography、post-process、resource pool 分工。注意 Pixi runtime、纹理和 RAF 的销毁。
+`sonnet/VisualizerSonnet.tsx` 负责 React shell/subtitle，`createSonnetPixiRuntime.ts` 创建 Pixi runtime（只管段落场景缓存、换歌溶解和每帧调度；外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」），换歌是商籁自己的墙钟遮盖溶解，所以覆写了骨架的 `swapSong`；shot 逐帧姿态 `sonnetShotFrame.ts`、场景转场选择 `sonnetSceneFrame.ts`、画框 `sonnetFrameOverlay.ts`、片尾模糊 `sonnetOutroBlur.ts`、主题图标纹理 `sonnetIconTextures.ts`）；其余 `sonnet*` 文件按 scene builder、shot flow、glyph/typography、post-process、resource pool 分工。注意 Pixi runtime、纹理和 RAF 的销毁。
 
 ### Tempera
 
 完整说明见 [`tempera/README.md`](tempera/README.md)——编译期分镜、拼贴排版、逐字时序、网点图形语汇、文字反色 filter、渐变调色、片尾卡、画布图片池都在那里。快速定位：
 
-- `tempera/VisualizerTempera.tsx`：React shell / subtitle；`createTemperaPixiRuntime.ts`：Pixi runtime（scene cache ±1、绝对时间驱动）
+- `tempera/VisualizerTempera.tsx`：React shell / subtitle；`createTemperaPixiRuntime.ts`：Pixi runtime（scene cache ±1、绝对时间驱动）。这两个文件里只有凝彩自己的部分，外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」）
 - `temperaProgram.ts` + `types.ts`：段落 / shot / slice 编译，121 种 shot kind
 - `temperaLayout.ts` + `temperaMotion.ts`：拼贴排版与逐字入场求解
 - `temperaDifferenceFilter.ts`：文字对背景逐像素反色，改动前务必先读那份说明里的约束
@@ -222,7 +229,7 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 绘光：舞台光式的歌词 PV——体积光束、烟雾、线稿与浮尘组成的「图形组」，歌词按光束明暗点亮。快速定位：
 
-- `lumiere/VisualizerLumiere.tsx`：React shell / subtitle；`createLumierePixiRuntime.ts`：Pixi runtime（WebGL only，建一次、换歌就地交接，scene cache ±1，一帧最多做一件贵的事）
+- `lumiere/VisualizerLumiere.tsx`：React shell / subtitle；`createLumierePixiRuntime.ts`：Pixi runtime（WebGL only，建一次、换歌就地交接，scene cache ±1，一帧最多做一件贵的事）。这两个文件里只有绘光自己的部分，外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」）
 - `lumiereProgram.ts` + `program.ts`：整首编译（段落首尾相接铺满时间轴、镜头、光位、段落转场）；纯音乐编译成只有间奏镜头的程序，不造 ♪ 虚拟行
 - `scene.ts` / `lumiereUnit.ts`：一个段落一个场景，运镜在场景内部；运行时只在外面的 holder 上套转场帧（`lumiereSceneFrames.ts`：出场帧 + 边界后的交叉渐变，熄灯的变暗由场景自己的 fadeOut 完成）
 - `lumiereSeamless.ts`：轨迹过渡（tuning `seamlessTransitions`，默认开）把按段落编好的程序并成整首一个单元——镜头 / 光位不变，段落之间也走光位交接，运镜按原段落往返推拉；它是编译选项（`LUMIERE_COMPILE_KEYS`），切换时重新编译、经同曲 swapSong 清场景缓存，不重建 WebGL。歌词窗口按需排版（只排当前行前后几行，见 `text/windowLines.ts`），所以整首一个单元建场景约 45–50 ms，与按段落相近；`lumiereUnitLayout.ts` 放领头光位 / 逐行排版 / 运镜这几个由镜头决定的纯函数
@@ -273,7 +280,7 @@ Visualizer 消费已解析的 `LyricData` / `Line` / `Word`，不负责解析 `.
 
 花火：日式歌词 PV——色块字、烟花 MG，镜头之间整个世界持续上升。移植自 lumisynth 的 `src/packs/hanabi`（设计说明在 lumisynth 的 `docs/HANABI.md`）。快速定位：
 
-- `hanabi/VisualizerHanabi.tsx`：React shell / subtitle；`createHanabiPixiRuntime.ts`：Pixi runtime（WebGL only，建一次、换歌就地交接，scene cache ±1，一帧最多做一件贵的事；空闲的帧里 `scene.prepare` 提前 1.5 秒备好马上要出场的镜头：画字形图集、建烟花池 / 装饰件 / 拼贴，建场景时只排版不光栅化）
+- `hanabi/VisualizerHanabi.tsx`：React shell / subtitle；`createHanabiPixiRuntime.ts`：Pixi runtime（WebGL only，建一次、换歌就地交接，scene cache ±1，一帧最多做一件贵的事；空闲的帧里 `scene.prepare` 提前 1.5 秒备好马上要出场的镜头：画字形图集、建烟花池 / 装饰件 / 拼贴，建场景时只排版不光栅化）。这两个文件里只有花火自己的部分，外壳与宿主控制流在 `pixi/` 的公共骨架里（见「Pixi 段落场景骨架」）
 - 性能约定：每帧有显隐、换混合模式或 Graphics 重画的层各自是渲染组（`isRenderGroup`：烟花池、环境层、每行字的色块层与字层、每个装饰件），Pixi 只重排那一组的绘制指令；叠加的闪光单独一个池画在上面，精灵不来回换混合模式。画质档（tuning `renderQuality`，`hanabiTuning.ts`）：均衡 / 省电只降烟花辉光的分辨率（少降对应的级数，辉光宽度不变），省电再少画环境粒子；字与全屏辉光始终满分辨率
 - `hanabiProgram.ts` + `program.ts`：整首编译（段落首尾相接铺满时间轴；第一句晚于 3 秒时前面单独一个间奏段；段后空隙 ≥ 3 秒时最后一句唱完 0.6 秒收住、剩下的给间奏镜头；长于 10 秒的间奏切成约 7 秒的几段；纯音乐只有间奏镜头）。分段规则与绘光共用 `../paragraphStructure.ts`
 - `scene.ts` + `timeline.ts`：一个段落一个场景，世界上升与旋转在场景内部（tuning `spin`：世界绕画面中心贯穿整个单元一直在转，镜头内约 11°/秒慢转、镜头边界跟着上升再甩过 34°–80°（`timeline.planSpin` 排角度）。`timeline.spin` 按角速度设计：上升窗口里世界与上升一起按 `easeSwing` 甩过去（速度是 (1 − u²)⁴ 的圆顶鼓包，两头缓、中间快，`SWING_SHARPNESS` 调缓急），慢转的速度用七次 smootherstep（`easeSeptic`）换过去，位置、角速度、角加速度都连续，慢转与快转之间不会一下顿住；上升与镜头内运镜在窗口里也用 `easeSwing` 过渡。每段从整首歌的方向起转，边界两成换向、之后一半概率转回，单元最后一个镜头一定转回原方向，段落之间接上的总是同一个方向。每个镜头的 holder 绕「定格时的画面中心」反向转回自己的角度，镜头中点时构图正好是原样）；运行时只在外面套段落转场帧（`hanabiSceneFrames.ts` + `hanabiTransitions.ts`：上升 ascend / 闪白 flash / 开花 bloom，出场帧 + 边界后的交叉渐变，上升的旧画面过了边界按原速继续滑走、转走，三种都带一点旋转，乘 `spin`）

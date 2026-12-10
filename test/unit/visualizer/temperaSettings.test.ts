@@ -113,11 +113,11 @@ describe('Tempera live texture resolution', () => {
             app: { renderer },
             sceneCache: new PixiSceneCache({ count: () => 0, build: () => null, destroy: () => undefined }),
             songSwap: new PixiSongSwap({ stage: () => null, commit: () => undefined, discard: () => undefined }),
-            activeParagraphIndex: -1,
+            activeIndex: -1,
             // Left at 0, as before the first resize pass: the snap then measures the host
             // itself, which is the fallback that keeps an early tuning change correct.
-            lastWidth: 0,
-            lastHeight: 0,
+            width: 0,
+            height: 0,
         });
         return { runtime, renderer };
     };
