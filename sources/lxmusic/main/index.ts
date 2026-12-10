@@ -271,7 +271,7 @@ export default function activate(api: FoliumSourceMainApi): void {
             // 没导入脚本时不联网，公开接口的歌词也不取。
             if (!state.active) return null;
             // 脚本声明了 lyric 的用脚本的（酷狗、QQ 只有这条路），否则用公开接口的；脚本答不上也退回公开接口。
-            if (state.active?.sources[parsed.platform]?.actions.includes('lyric')) {
+            if (state.active.sources[parsed.platform]?.actions.includes('lyric')) {
                 try {
                     const { script } = await activeScript();
                     const answer = await sandbox.call(script, {

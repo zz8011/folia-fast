@@ -99,11 +99,11 @@ export const spotifySongOf = (
 };
 
 export const normalizeSpotifyUser = (raw: unknown): FoliumSourceUser => {
-    const item = (raw ?? {}) as Partial<FoliumSourceUser>;
+    const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     return {
-        id: String(item.id ?? ''),
-        nickname: String(item.nickname ?? ''),
-        avatarUrl: item.avatarUrl || '',
+        id: typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id) : '',
+        nickname: typeof item.nickname === 'string' || typeof item.nickname === 'number' ? String(item.nickname) : '',
+        avatarUrl: typeof item.avatarUrl === 'string' ? item.avatarUrl : '',
         ...(item.vipType === undefined ? {} : { vipType: Number(item.vipType) || 0 }),
     };
 };

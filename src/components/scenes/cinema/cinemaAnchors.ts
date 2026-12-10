@@ -44,7 +44,8 @@ export const cinemaSeats = (): ViewpointAnchor[] => {
     // The free seat of that row nearest the middle.
     const preferred = seats
         .filter(seat => seat.row === String(PREFERRED_ROW + 1) && !seat.occupied)
-        .sort((left, right) => Math.abs(left.eye[0]) - Math.abs(right.eye[0]))[0];
+        .sort((left, right) => Math.abs(left.eye[0]) - Math.abs(right.eye[0]))
+        .at(0);
     if (preferred) preferred.preferred = true;
     return seats;
 };

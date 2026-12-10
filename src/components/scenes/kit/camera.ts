@@ -60,7 +60,7 @@ export const viewpointRig = (ctx: SceneContext, options: ViewpointRigOptions = {
             const seats = ctx.anchors.list('viewpoint');
             const wanted = (typeof options.viewpoint === 'function' ? options.viewpoint() : options.viewpoint) ?? ctx.viewpoints.chosen() ?? undefined;
             // A taken seat is not sat in (as the seat map shows it): the preferred one instead.
-            const seat = seats.find(entry => entry.id === wanted && !entry.occupied) ?? seats.find(entry => entry.preferred) ?? seats[0];
+            const seat = seats.find(entry => entry.id === wanted && !entry.occupied) ?? seats.find(entry => entry.preferred) ?? seats.at(0);
             if (!seat) return;
             aimCamera(camera, eye.set(...seat.eye), target.set(...seat.lookAt), options.head ?? still);
         },

@@ -1483,9 +1483,6 @@
     "@typescript-eslint/no-explicit-any": {
       "count": 2
     },
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    },
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 2
     },
@@ -1609,7 +1606,7 @@
       "count": 8
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 3
+      "count": 1
     },
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 12
@@ -1683,7 +1680,7 @@
       "count": 19
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 6
+      "count": 2
     },
     "@typescript-eslint/no-unnecessary-template-expression": {
       "count": 1
@@ -1716,9 +1713,6 @@
   "sources/qq/core/qqRecommendations.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 8
-    },
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
     },
     "@typescript-eslint/no-unsafe-assignment": {
       "count": 5
@@ -1867,9 +1861,6 @@
     },
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 2
-    },
-    "@typescript-eslint/no-unnecessary-type-conversion": {
-      "count": 2
     }
   },
   "sources/spotify/client/spotifyRecommendations.ts": {
@@ -1964,9 +1955,6 @@
   "sources/ytm/client/ytmNormalize.ts": {
     "@typescript-eslint/no-unnecessary-condition": {
       "count": 1
-    },
-    "@typescript-eslint/no-unnecessary-type-conversion": {
-      "count": 2
     }
   },
   "sources/ytm/client/ytmRecommendations.ts": {

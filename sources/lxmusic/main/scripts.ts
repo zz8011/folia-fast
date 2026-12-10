@@ -132,7 +132,7 @@ const codeKey = (id: string) => `script:${id}`;
 const isRecord = (value: unknown): value is LxScriptRecord => (
     !!value && typeof value === 'object'
     && typeof (value as LxScriptRecord).id === 'string'
-    && typeof (value as LxScriptRecord).info?.name === 'string'
+    && typeof (value as { info?: { name?: unknown } | null }).info?.name === 'string'
 );
 
 /** 脚本库：清单、原文、当前用哪个、搜哪家平台。都在模组自己的 storage 里。 */
@@ -161,7 +161,7 @@ export const createScriptLibrary = (storage: ScriptStorage) => {
             return {
                 scripts: records,
                 active,
-                platform: platform && supported.includes(platform) ? platform : supported[0] ?? null,
+                platform: platform && supported.includes(platform) ? platform : supported.at(0) ?? null,
                 platforms: supported,
             };
         },
