@@ -20,16 +20,22 @@ export type GridCardBoxTier = GridCardBox & {
 const GRID_BREAKPOINT_WIDTHS = [768, 1440, 2000] as const;
 
 /**
+ * 一张网格自己的断点表：三个切点分出的四档各一条。写成定长元组，表里少一档、多一档在编译期就不过，
+ * 不会等到最宽的那一屏取到 undefined。
+ */
+export type GridBreakpointTiers<T> = readonly [T, T, T, T];
+
+/**
  * 按画布宽度挑一档。表是各网格自己的（卡片尺寸不一样），切点只有这一组，
  * 所以「多宽算哪一档」只在这里写一遍。
  */
-export const pickGridBreakpointTier = <T>(width: number, tiers: readonly T[]): T => {
+export const pickGridBreakpointTier = <T>(width: number, tiers: GridBreakpointTiers<T>): T => {
     const tier = GRID_BREAKPOINT_WIDTHS.findIndex(limit => width < limit);
     return tiers[tier === -1 ? tiers.length - 1 : tier];
 };
 
 /** 按格卡片（曲库、歌手墙）每一档的盒子、列距 / 行距和离屏衰减、LOD 的距离。 */
-export const GRID_CARD_BOXES: readonly GridCardBoxTier[] = [
+export const GRID_CARD_BOXES: GridBreakpointTiers<GridCardBoxTier> = [
     // 窄屏
     { cardWidth: 180, cardHeight: 280, spacingX: 205, spacingY: 270, maxDistance: 420, lodStart: 280, lodEnd: 320 },
     // 桌面

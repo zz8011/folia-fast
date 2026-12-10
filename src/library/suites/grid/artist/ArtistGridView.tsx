@@ -28,7 +28,7 @@ import { artistAlbumEntryKey, artistSongEntryKey } from '../../../core/artist/ar
 import { PolaroidCard } from '../shared/PolaroidCard';
 import { useGridStayPlayback } from '../shared/useGridStayPlayback';
 import { HEX_CARD_CENTER_SCALE } from '../shared/hexCardTransform';
-import { GRID_CARD_BOXES, pickGridBreakpointTier, squareGridCardBox } from '../shared/gridCardLayout';
+import { GRID_CARD_BOXES, pickGridBreakpointTier, squareGridCardBox, type GridBreakpointTiers } from '../shared/gridCardLayout';
 import { findGridNeighborIndex, isKeyboardHandledByTarget, resolveGridDragBounds, resolveGridRenderRing } from '../shared/gridViewportGeometry';
 import { useGridWheelTargetSync } from '../shared/useGridViewport';
 import {
@@ -268,7 +268,7 @@ const getLowResCoverUrl = (url: string): string => getSizedCoverUrl(url, 150);
 // The sizes of the artist wall's own round picture and bio card, per container-width breakpoint.
 // The card box and hex spacing at the same cut points come from the shared table. Lifted out of
 // the component so the memo shows only the choice between the plain box and the squared one.
-const ARTIST_WALL_SIZES = [
+const ARTIST_WALL_SIZES: GridBreakpointTiers<{ avatarSize: number; bioWidth: number; bioHeight: number }> = [
     { avatarSize: 200, bioWidth: 360, bioHeight: 200 },
     { avatarSize: 280, bioWidth: 480, bioHeight: 260 },
     { avatarSize: 320, bioWidth: 540, bioHeight: 280 },

@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld('electron', {
     applyPerfCheckChoice: (choice) => ipcRenderer.invoke('perf-check-apply', choice),
     logPerfCheck: (text) => ipcRenderer.invoke('perf-check-log', text),
     finishPerfCheck: () => ipcRenderer.invoke('perf-check-done'),
+    // Every listener below spells out its ipcRenderer "on" and "removeListener" calls with the channel as a string
+    // literal inside the call: dev/dedicatus/ipc/scanIpc.mjs reads the channels preload uses by matching those
+    // literals (comments included), so a shared subscribe() helper would leave every listener off that scan.
     onPerfCheckState: (callback) => {
         const listener = (_event, state) => callback(state);
         ipcRenderer.on('perf-check-state', listener);

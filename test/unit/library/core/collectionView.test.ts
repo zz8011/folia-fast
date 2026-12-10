@@ -1,3 +1,4 @@
+// @builtin-sources
 import { describe, expect, it, vi } from 'vitest';
 import {
     deriveDisplayTracks,
@@ -5,7 +6,7 @@ import {
     resolveContextTracks,
     type LocalTrackSortContext,
 } from '@/library/core/collection/collectionView';
-import { resolveGridViewContextTracks } from '@/library/suites/grid/collection/gridViewContextActions';
+import { isTrackShownUnplayable } from '@/services/foliaPlaylist/trackSourceState';
 import { buildLocalQueue } from '@/services/playbackAdapters';
 import { omni } from '@/services/onlineMusic/omni';
 import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
@@ -96,17 +97,28 @@ describe('playable and context tracks', () => {
         expect(resolveContextTracks([], playable, unavailable)).toEqual([]);
     });
 
-    it('keeps the grid wrapper on the same rule', () => {
-        // 网格那一层用的是「这一行现在播不播得了」（歌下架，或者它的音源不在）：这里让音源在。
+    it('集合页和网格传进去的都是「这一行现在播不播得了」：平台下架的、音源被停用的命中歌都不算在操作范围里', () => {
+        // 注册了的网易云音源在：平台下架按 privilege.st < 0 判。这里先让音源开着。
         const naming = vi.spyOn(omni, 'getProviderNaming').mockReturnValue({ displayName: 'N', shortName: 'N' });
         const switchedOn = vi.spyOn(omni, 'isSourceSwitchedOn').mockReturnValue(true);
-        const playable = derivePlayableTracks(tracks, () => false);
-        expect(resolveGridViewContextTracks([{ rawTrack: tracks[2] }, {}], playable, true)).toEqual([tracks[2]]);
-        expect(resolveGridViewContextTracks([{ rawTrack: tracks[2] }], playable, false)).toBe(playable);
-        // 音源被停用：筛选命中的那一行也不算在操作范围里。
-        switchedOn.mockReturnValue(false);
-        expect(resolveGridViewContextTracks([{ rawTrack: tracks[2] }, {}], playable, true)).toEqual([]);
-        naming.mockRestore();
-        switchedOn.mockRestore();
+        try {
+            const takenDown = { ...online('d'), privilege: { st: -200 } } as SongResult;
+            expect(isTrackShownUnplayable(tracks[2])).toBe(false);
+            expect(isTrackShownUnplayable(takenDown)).toBe(true);
+
+            const playable = derivePlayableTracks([...tracks, takenDown], isTrackShownUnplayable);
+            expect(ids(playable)).toEqual(['a', 'b', 'c']);
+            // 没有筛选：操作范围就是全部可播放曲目（同一个数组）。
+            expect(resolveContextTracks(null, playable, isTrackShownUnplayable)).toBe(playable);
+            // 有筛选：命中里现在播不了的那一首不算；筛选没有结果就是空的。
+            expect(resolveContextTracks([tracks[1], takenDown], playable, isTrackShownUnplayable)).toEqual([tracks[1]]);
+            expect(resolveContextTracks([], playable, isTrackShownUnplayable)).toEqual([]);
+            // 音源被停用：筛选命中的那一行也播不了，不算在操作范围里。
+            switchedOn.mockReturnValue(false);
+            expect(resolveContextTracks([tracks[1]], playable, isTrackShownUnplayable)).toEqual([]);
+        } finally {
+            naming.mockRestore();
+            switchedOn.mockRestore();
+        }
     });
 });
