@@ -21,8 +21,9 @@ type ProbeResponse = { status: number | undefined; data: unknown };
 type Seen = { method: string | undefined; url: string | undefined; headers: IncomingHttpHeaders; body: string };
 type Handler = (request: IncomingMessage, response: ServerResponse) => void;
 
-const { cookieHeaders, requestOnce } = createRequire(import.meta.url)('../../manual/netease_xeapi_probe.cjs') as {
+const { cookieHeaders, headerLines, requestOnce } = createRequire(import.meta.url)('../../manual/netease_xeapi_probe.cjs') as {
     cookieHeaders: () => Record<string, string>;
+    headerLines: (options: { host: string; timeoutMs: number; repeat: number; maxIps: number }, ips: string[], compareIps: string[]) => string[];
     requestOnce: (options: ProbeOptions) => Promise<ProbeResponse>;
 };
 
@@ -144,6 +145,26 @@ describe('netease xeapi 探测脚本的 Cookie', () => {
         await send();
         expect(required(seen).headers.cookie).toBeUndefined();
         expect(required(seen).headers['user-agent']).toContain('NeteaseMusic/');
+    });
+
+    it('没设 NETEASE_PROBE_COOKIE 时开头多一行提示：with Cookie / pinned IP 两条不带 Cookie 头；设了就没有这一行', () => {
+        const options = { host: 'interface.music.163.com', timeoutMs: 8000, repeat: 1, maxIps: 8 };
+
+        vi.stubEnv('NETEASE_PROBE_COOKIE', '');
+        const without = headerLines(options, ['203.0.113.1'], []);
+        expect(without).toHaveLength(8);
+        const notice = required(without.at(-1));
+        expect(notice).toContain('NETEASE_PROBE_COOKIE');
+        expect(notice).toContain('with Cookie');
+        expect(notice).toContain('pinned IP');
+        expect(notice).toContain("NETEASE_PROBE_COOKIE='...'");
+
+        vi.stubEnv('NETEASE_PROBE_COOKIE', 'probe=1');
+        const withCookie = headerLines(options, ['203.0.113.1'], []);
+        expect(withCookie).toHaveLength(7);
+        // time= 那一行两次调用差几毫秒，不比。
+        const untimed = (lines: string[]) => lines.filter((line) => !line.startsWith('time='));
+        expect(untimed(withCookie)).toEqual(untimed(without.slice(0, -1)));
     });
 
     it('探测脚本里没有写死的 Cookie', () => {

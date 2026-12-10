@@ -14,19 +14,15 @@ import {
 import { resolveLucideIconNames } from '../../../services/lucideIconResolver';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
 import { beatImpact, downbeatImpact } from '../../../stores/motionSignals';
-import { loadPixi } from '../pixi/loadPixi';
-import { linkPixiPrograms } from '../pixi/pixiProgramLinks';
-import { makePixiContext } from '../pixi/pixiWebGLContext';
+import { createBloomFilter, type BloomFilter } from '../pixi/bloomFilter';
 import { destroyPixiContainerChildren } from '../pixi/pixiDisplayResources';
-import { PixiSceneCache } from '../pixiSceneCache';
-import { PixiSongSwap } from '../pixiSongSwap';
+import { createPixiStageApp, PixiSceneRuntime } from '../pixi/pixiSceneRuntime';
 import { HanabiCreditsLayer, type HanabiCreditsMetadata } from './hanabiCreditsLayer';
 import { findHanabiParagraphIndexAtTime, type HanabiProgram } from './hanabiProgram';
 import { applyHanabiLayerFrame, buildHanabiSceneEntry, destroyHanabiSceneEntry, hanabiSpinDirection, type HanabiSceneEntry } from './hanabiSceneEntry';
 import { resolveHanabiSceneFrames } from './hanabiSceneFrames';
 import { HanabiSkyLayer } from './hanabiSky';
 import { changedHanabiKeys, HANABI_OVERLAY_KEYS, requiresHanabiSceneRebuild, resolveHanabiBaseResolution } from './hanabiTuning';
-import { createBloomFilter, type BloomFilter } from '../pixi/bloomFilter';
 import { rescaleBeatEnvelope, resolveHanabiBeatPulse } from './hanabiBeatFx';
 import { resolveHanabiChorusWeight, resolveHanabiScreenBloomStrength } from './hanabiScreenBloom';
 import { createHanabiTextures } from './mg/textures';
@@ -36,7 +32,7 @@ import { buildHanabiOverlay } from './overlay';
 import type { HanabiTextures, HanabiTuning, PixiModule } from './types';
 
 // src/components/visualizer/hanabi/createHanabiPixiRuntime.ts
-// 花火的 Pixi 运行时：建一次，换歌就地交接（pixiRuntimeHost.ts）。每帧只读 currentTime 这个 MotionValue，
+// 花火的 Pixi 运行时：建一次，换歌就地交接（pixiSceneRuntime.ts）。每帧只读 currentTime 这个 MotionValue，
 // 按 hanabiSceneFrames 决定画哪几个段落场景，场景缓存当前段 ±1（同绘光），一帧最多做一件贵的事
 // （建一个场景 / 备一个马上要出场的镜头 / 建片尾卡 / 销毁一个被换下的场景）。粒子纹理整个运行时共用（分辨率变了重画）。
 // 层级：夜空底 → 段落场景 → 片尾卡 → 画框。
@@ -69,10 +65,6 @@ export interface HanabiRuntimeOptions {
     signal?: AbortSignal;
 }
 
-/** 场景要重建时等多久（滑块拖动、窗口拖拽缩放时不每帧重建）。 */
-const REBUILD_DEBOUNCE_MS = 220;
-const MIN_WIDTH = 320;
-const MIN_HEIGHT = 240;
 /** 夜空不透明度到这里以上，配色按深色底算（纸白字、亮色描边）。 */
 const DARK_SKY = 0.5;
 const NIGHT_BACKGROUND = '#0b0d24';
@@ -82,33 +74,7 @@ const resolveRenderResolution = (devicePixelRatio: number, scale: LyricRenderSca
     resolveLyricPixelRatio(resolveHanabiBaseResolution(devicePixelRatio), scale)
 );
 
-export class HanabiPixiRuntime {
-    private readonly sceneCache = new PixiSceneCache<HanabiSceneEntry>({
-        count: () => this.options.song.program.paragraphs.length,
-        build: index => {
-            const entry = this.buildEntry(this.options.song, index);
-            this.sceneLayer.addChild(entry.holder);
-            return entry;
-        },
-        destroy: entry => destroyHanabiSceneEntry(entry),
-        detach: entry => entry.holder.parent?.removeChild(entry.holder),
-    });
-    private readonly songSwap = new PixiSongSwap<HanabiSongContext, HanabiSceneEntry>({
-        stage: song => this.stageSong(song),
-        commit: (song, staged) => this.commitSong(song, staged),
-        discard: entry => destroyHanabiSceneEntry(entry),
-    });
-    private activeIndex = -1;
-    private destroyed = false;
-    private resizeObserver: ResizeObserver | null = null;
-    private width = 0;
-    private height = 0;
-    private renderResolution = 1;
-    private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
-    private rebuildDue = false;
-    /** 场景、片尾卡、画框用的主题：夜空够深时背景色换成夜色，配色按深色底取。 */
-    private sceneTheme: { source: Theme; dark: boolean; theme: Theme } | null = null;
-
+export class HanabiPixiRuntime extends PixiSceneRuntime<HanabiRuntimeOptions, HanabiSceneEntry> {
     private textures: HanabiTextures | null = null;
     private texturesResolution = 0;
     /** 分辨率变了换下来的纹理：还被已建好的场景用着，等场景都换掉后再放。 */
@@ -124,49 +90,27 @@ export class HanabiPixiRuntime {
     private readonly beatSource: HanabiBeatSource = { events: [], strength: 0, trackScale: 1 };
 
     private sky!: HanabiSkyLayer;
-    private sceneLayer!: Container;
     private overlayLayer!: Container;
-    private credits!: HanabiCreditsLayer;
+    protected credits!: HanabiCreditsLayer;
+    /** 场景、片尾卡、画框用的主题：夜空够深时背景色换成夜色，配色按深色底取。 */
+    private sceneTheme: { source: Theme; dark: boolean; theme: Theme } | null = null;
 
     private constructor(
-        private readonly pixi: PixiModule,
-        private readonly options: HanabiRuntimeOptions,
-        private readonly app: import('pixi.js').Application,
-    ) { }
+        pixi: PixiModule,
+        options: HanabiRuntimeOptions,
+        app: import('pixi.js').Application,
+        label: string,
+    ) {
+        super(pixi, options, app, label);
+    }
 
     static async create(options: HanabiRuntimeOptions) {
-        const pixi = await loadPixi();
-        const contextOptions = {
-            // 画布透明：夜空不透明度小于 1 时 folia 的共享背景要透出来。
-            backgroundAlpha: 0,
-            antialias: options.antialias,
-            powerPreference: 'high-performance',
-        } as const;
-        const context = await makePixiContext(pixi, contextOptions, options.signal);
-        const app = new pixi.Application();
-        const width = Math.max(options.host.clientWidth, MIN_WIDTH);
-        const height = Math.max(options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveRenderResolution(window.devicePixelRatio, options.renderScale);
-        await app.init({
-            width,
-            height,
-            ...contextOptions,
-            ...context,
-            autoDensity: true,
-            resolution,
-            autoStart: false,
-            sharedTicker: false,
-            preference: 'webgl',
-        });
-        if (app.renderer.type !== pixi.RendererType.WEBGL) {
-            app.destroy({ removeView: true });
-            throw new Error('Hanabi requires WebGL');
-        }
+        const { pixi, app } = await createPixiStageApp('Hanabi', options, resolveRenderResolution);
         // 字形图集按物理像素封顶时要知道 GPU 单张纹理能多大。
         const gl = (app.renderer as { gl?: WebGLRenderingContext | WebGL2RenderingContext }).gl;
         if (gl) setHanabiGlyphTextureLimit(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number);
-        const runtime = new HanabiPixiRuntime(pixi, options, app);
-        runtime.renderResolution = resolution;
+        const runtime = new HanabiPixiRuntime(pixi, options, app, 'Hanabi');
+        // 夜空不透明度小于 1 时 folia 的共享背景要透出来（画布是透明的，见 pixiSceneRuntime.ts）。
         runtime.sky = new HanabiSkyLayer(pixi);
         runtime.sceneLayer = new pixi.Container();
         // 交叉渐变时两个段落场景叠放，按段落顺序排。
@@ -174,64 +118,11 @@ export class HanabiPixiRuntime {
         runtime.overlayLayer = new pixi.Container();
         runtime.credits = new HanabiCreditsLayer(pixi);
         app.stage.addChild(runtime.sky.view, runtime.sceneLayer, runtime.credits.holder, runtime.overlayLayer);
-
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Hanabi runtime creation was cancelled', 'AbortError');
-        }
-        await runtime.install();
-        if (options.signal?.aborted) {
-            runtime.destroy();
-            throw new DOMException('Hanabi runtime creation was cancelled', 'AbortError');
-        }
-        return runtime;
+        return runtime.ready();
     }
 
-    /** 第一帧分几步做（同绘光）：建上下文后另起一个任务建第一个场景并链接着色器，之后画布才放上页面。 */
-    private async install() {
-        await new Promise((resolve) => { window.setTimeout(resolve); });
-        if (this.options.signal?.aborted) return;
-        this.resizeToHost(true);
-        this.renderFrame();
-        await linkPixiPrograms(this.pixi, this.app.renderer, this.app.stage, 'Hanabi', this.options.signal);
-        if (this.options.signal?.aborted) return;
-        this.options.host.appendChild(this.app.canvas);
-        this.app.canvas.style.cssText = 'width:100%;height:100%;display:block';
-        this.app.ticker.add(this.renderFrame);
-        this.resizeObserver = new ResizeObserver(() => {
-            if (this.destroyed || !this.resizeToHost(false)) return;
-            if (this.options.paused) this.renderOnce();
-        });
-        this.resizeObserver.observe(this.options.host);
-        this.app.renderer.render(this.app.stage);
-        if (!this.options.paused) this.app.start();
-    }
-
-    /** 尺寸没变返回 false。渲染器立刻跟上，场景（尺寸烘焙在里面）防抖重建。 */
-    private resizeToHost(immediate: boolean) {
-        if (this.destroyed) return false;
-        const width = Math.max(this.options.host.clientWidth, MIN_WIDTH);
-        const height = Math.max(this.options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveRenderResolution(window.devicePixelRatio, this.options.renderScale);
-        if (width === this.width && height === this.height && resolution === this.renderResolution) return false;
-        this.width = width;
-        this.height = height;
-        this.renderResolution = resolution;
-        this.app.renderer.resize(width, height, resolution);
-        this.drawOverlay();
-        if (immediate) this.rebuildDue = true;
-        else this.scheduleRebuild();
-        return true;
-    }
-
-    private scheduleRebuild() {
-        if (this.rebuildTimer !== null) clearTimeout(this.rebuildTimer);
-        this.rebuildTimer = setTimeout(() => {
-            this.rebuildTimer = null;
-            if (this.destroyed) return;
-            this.rebuildDue = true;
-            if (this.options.paused) this.renderOnce();
-        }, REBUILD_DEBOUNCE_MS);
+    protected override resolveResolution(devicePixelRatio: number, scale: LyricRenderScale) {
+        return resolveRenderResolution(devicePixelRatio, scale);
     }
 
     private themeFor(theme: Theme) {
@@ -251,7 +142,7 @@ export class HanabiPixiRuntime {
         return this.textures;
     }
 
-    private drawOverlay() {
+    protected override drawOverlay() {
         destroyPixiContainerChildren(this.overlayLayer);
         const { tuning } = this.options;
         if (!tuning.overlayFrame || tuning.textOnly || this.width === 0) return;
@@ -265,7 +156,11 @@ export class HanabiPixiRuntime {
         ));
     }
 
-    private buildEntry(song: HanabiSongContext, index: number) {
+    protected override onResized() {
+        this.drawOverlay();
+    }
+
+    protected override buildEntry(song: HanabiSongContext, index: number) {
         return buildHanabiSceneEntry(this.pixi, {
             width: this.width,
             height: this.height,
@@ -293,9 +188,12 @@ export class HanabiPixiRuntime {
         return resolveLucideIconNames(theme.lyricsIcons);
     }
 
-    private clearScenes() {
-        this.sceneCache.clear();
-        this.activeIndex = -1;
+    protected override destroyEntry(entry: HanabiSceneEntry) {
+        destroyHanabiSceneEntry(entry);
+    }
+
+    protected override findParagraphIndex(song: HanabiSongContext, time: number) {
+        return findHanabiParagraphIndexAtTime(song.program, time);
     }
 
     /**
@@ -308,7 +206,7 @@ export class HanabiPixiRuntime {
         this.retiredTextures.splice(0).forEach(textures => textures.destroy());
     }
 
-    private renderFrame = () => {
+    protected override renderFrame = () => {
         if (this.destroyed) return;
         const time = this.options.currentTime.get();
         this.songSwap.advance();
@@ -467,58 +365,6 @@ export class HanabiPixiRuntime {
         };
     }
 
-    renderOnce() {
-        if (this.destroyed || !this.app.canvas.isConnected) return;
-        this.renderFrame();
-        if (this.destroyed) return;
-        this.app.renderer.render(this.app.stage);
-    }
-
-    /**
-     * 换歌：新歌当前段落的场景在第一帧建好（旧歌还在画），第二帧切过去；换下的场景之后一帧销毁一个。
-     * 不是真正的换歌（同一个 seed：主题改了、歌词晚到）、暂停中、还没有画面时直接替换。
-     */
-    swapSong(next: HanabiSongContext, signal?: AbortSignal): Promise<void> {
-        if (this.destroyed) return Promise.resolve();
-        if (
-            next.seed === this.options.song.seed
-            || this.songSwap.active
-            || this.width === 0
-            || this.sceneCache.size === 0
-            || this.options.paused
-            || signal?.aborted
-        ) {
-            this.commitSong(next, null);
-            if (this.options.paused) this.renderOnce();
-            return Promise.resolve();
-        }
-        return this.songSwap.begin(next, signal);
-    }
-
-    /** 交接的第一帧：离屏建好新歌当前段落的场景（不进缓存，旧歌的场景被换下时它不受影响）。 */
-    private stageSong(song: HanabiSongContext) {
-        const index = findHanabiParagraphIndexAtTime(song.program, this.options.currentTime.get());
-        if (index < 0 || index >= song.program.paragraphs.length) return null;
-        const entry = this.buildEntry(song, index);
-        entry.holder.visible = false;
-        this.sceneLayer.addChild(entry.holder);
-        return entry;
-    }
-
-    private commitSong(next: HanabiSongContext, staged: HanabiSceneEntry | null) {
-        const themeChanged = next.theme !== this.options.song.theme;
-        this.options.song = next;
-        if (staged) {
-            this.sceneCache.retireAll();
-            this.sceneCache.adopt(staged.index, staged);
-            this.activeIndex = staged.index;
-        } else {
-            this.clearScenes();
-        }
-        this.credits.invalidate();
-        if (themeChanged) this.drawOverlay();
-    }
-
     /** 就地应用 tuning：夜空每帧现读，画框按需重画，烘焙进场景的字段（含夜空深浅换配色）防抖重建。 */
     setTuning(tuning: HanabiTuning) {
         if (this.destroyed || tuning === this.options.tuning) return;
@@ -530,27 +376,12 @@ export class HanabiPixiRuntime {
         if (this.options.paused) this.renderOnce();
     }
 
-    /** 就地换分辨率倍数：同窗口缩放，渲染器立刻跟上，场景（字形图集、粒子纹理按分辨率画）防抖重建。 */
-    setRenderScale(scale: LyricRenderScale) {
-        if (this.destroyed || scale === this.options.renderScale) return;
-        this.options.renderScale = scale;
-        // 还没装好（第一帧前）时 install 里的 resizeToHost 会按新倍数来。
-        if (this.width === 0) return;
-        if (this.resizeToHost(false) && this.options.paused) this.renderOnce();
-    }
-
     setShowText(showText: boolean) {
         if (this.destroyed || showText === this.options.showText) return;
         this.options.showText = showText;
         const apply = (entry: HanabiSceneEntry) => entry.scene.setLayerVisibility({ graphics: true, text: showText, mid: false });
         this.sceneCache.forEach(apply);
         if (this.songSwap.staged) apply(this.songSwap.staged);
-        if (this.options.paused) this.renderOnce();
-    }
-
-    setStaticMode(staticMode: boolean) {
-        if (this.destroyed || staticMode === this.options.staticMode) return;
-        this.options.staticMode = staticMode;
         if (this.options.paused) this.renderOnce();
     }
 
@@ -566,29 +397,7 @@ export class HanabiPixiRuntime {
         if (this.options.paused) this.renderOnce();
     }
 
-    setPaused(paused: boolean) {
-        if (this.destroyed) return;
-        this.options.paused = paused;
-        if (paused) {
-            this.app.stop();
-            this.renderOnce();
-        } else {
-            this.app.start();
-        }
-    }
-
-    destroy() {
-        if (this.destroyed) return;
-        this.destroyed = true;
-        // 先放掉等交接的人，否则 pixiRuntimeHost 的 drain 循环会一直停在这个 promise 上。
-        this.songSwap.settle(false);
-        if (this.rebuildTimer !== null) clearTimeout(this.rebuildTimer);
-        this.rebuildTimer = null;
-        this.resizeObserver?.disconnect();
-        this.resizeObserver = null;
-        this.app.stop();
-        this.app.ticker.remove(this.renderFrame);
-        this.sceneCache.destroyAll();
+    protected override releaseLayers() {
         this.credits?.destroy();
         this.sky?.destroy();
         if (this.sceneLayer) this.sceneLayer.filters = [];
@@ -598,6 +407,5 @@ export class HanabiPixiRuntime {
         // 粒子纹理由运行时持有，场景与片尾卡都已销毁，这里最后释放。
         this.textures?.destroy();
         this.retiredTextures.splice(0).forEach(textures => textures.destroy());
-        this.app.destroy({ removeView: true }, { children: true });
     }
 }

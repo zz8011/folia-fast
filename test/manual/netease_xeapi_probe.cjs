@@ -232,19 +232,35 @@ async function resolveHost(host) {
   }
 }
 
+/**
+ * 开头的说明行。没设 NETEASE_PROBE_COOKIE 时多一行提示：带 Cookie 的两条用例照样跑，只是不带 Cookie 请求头。
+ */
+function headerLines(options, ips, compareIps) {
+  const lines = [
+    'Netease xeapi key probe',
+    `time=${new Date().toISOString()}`,
+    `host=${options.host}`,
+    `compareHost=${COMPARE_HOST}`,
+    `timeoutMs=${options.timeoutMs} repeat=${options.repeat} maxIps=${options.maxIps}`,
+    `resolved=${ips.join(', ') || '(none)'}`,
+    `compareResolved=${compareIps.join(', ') || '(none)'}`,
+  ];
+  if (!process.env.NETEASE_PROBE_COOKIE) {
+    lines.push(
+      "NETEASE_PROBE_COOKIE 没有设置：'POST xeapi key with Cookie'、'POST xeapi key pinned IP' 这两条不会附带 Cookie 请求头；"
+      + "需要带 Cookie 时请传 NETEASE_PROBE_COOKIE='...'",
+    );
+  }
+  return lines;
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const deviceId = generateProbeDeviceId();
   const ips = (await resolveHost(options.host)).slice(0, options.maxIps);
   const compareIps = (await resolveHost(COMPARE_HOST)).slice(0, options.maxIps);
 
-  console.log('Netease xeapi key probe');
-  console.log(`time=${new Date().toISOString()}`);
-  console.log(`host=${options.host}`);
-  console.log(`compareHost=${COMPARE_HOST}`);
-  console.log(`timeoutMs=${options.timeoutMs} repeat=${options.repeat} maxIps=${options.maxIps}`);
-  console.log(`resolved=${ips.join(', ') || '(none)'}`);
-  console.log(`compareResolved=${compareIps.join(', ') || '(none)'}`);
+  headerLines(options, ips, compareIps).forEach((line) => console.log(line));
   console.log('');
 
   const baseHeaders = formHeaders();
@@ -316,7 +332,7 @@ async function main() {
   }
 }
 
-module.exports = { cookieHeaders, requestOnce };
+module.exports = { cookieHeaders, headerLines, requestOnce };
 
 if (require.main === module) {
   main()

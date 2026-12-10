@@ -4716,11 +4716,6 @@
       "count": 1
     }
   },
-  "src/components/visualizer/hanabi/VisualizerHanabi.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    }
-  },
   "src/components/visualizer/hanabi/catalog.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -4783,10 +4778,7 @@
       "count": 5
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 8
-    },
-    "@typescript-eslint/no-unsafe-enum-comparison": {
-      "count": 1
+      "count": 7
     }
   },
   "src/components/visualizer/hanabi/credits.ts": {
@@ -5082,11 +5074,6 @@
       "count": 1
     }
   },
-  "src/components/visualizer/lumiere/VisualizerLumiere.tsx": {
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 1
-    }
-  },
   "src/components/visualizer/lumiere/catalog.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -5097,13 +5084,10 @@
   },
   "src/components/visualizer/lumiere/createLumierePixiRuntime.ts": {
     "@typescript-eslint/consistent-type-imports": {
-      "count": 4
+      "count": 3
     },
     "@typescript-eslint/no-unnecessary-condition": {
-      "count": 7
-    },
-    "@typescript-eslint/no-unsafe-enum-comparison": {
-      "count": 1
+      "count": 6
     }
   },
   "src/components/visualizer/lumiere/credits.ts": {

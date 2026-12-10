@@ -330,7 +330,7 @@ describe('what a source may not do, each refused by the build', () => {
             const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
             pkg.dependencies['folia-root'] = `file:${ROOT.replace(/\\/g, '/')}`;
             fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
-            fs.appendFileSync(path.join(dir, 'main/index.ts'), "\nimport 'folia-root/shared/networkErrorText.cjs';\n");
+            fs.appendFileSync(path.join(dir, 'main/index.ts'), "\nimport 'folia-root/shared/themeSanitizer.mjs';\n");
         }, /不 import 宿主的代码：shared/],
         ['names a worker entry outside its folder', (dir) => {
             fs.writeFileSync(path.join(path.dirname(dir), 'outside.ts'), 'export {};\n');
