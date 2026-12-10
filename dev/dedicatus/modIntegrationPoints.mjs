@@ -6,6 +6,7 @@
 
 export const MOD_INTEGRATION_POINTS = [
     'src/App.tsx',
+    'src/components/app/AppScene.tsx',
     'src/bootstrap.tsx',
     'src/components/ProgressBar.tsx',
     'src/components/UnifiedPanel.tsx',

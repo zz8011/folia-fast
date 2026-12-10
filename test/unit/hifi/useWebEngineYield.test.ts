@@ -209,8 +209,9 @@ describe('useWebEngineYield', () => {
 
 describe('the decks in App', () => {
     const app = fs.readFileSync(path.resolve(__dirname, '../../../src/App.tsx'), 'utf8');
-    const deckStart = app.indexOf('const renderAudioDeck = ');
-    const deck = app.slice(deckStart, app.indexOf('\n    );\n', deckStart));
+    const audioDecks = fs.readFileSync(path.resolve(__dirname, '../../../src/components/app/playback/AudioDecks.tsx'), 'utf8');
+    const deckStart = audioDecks.indexOf('const renderAudioDeck = ');
+    const deck = audioDecks.slice(deckStart, audioDecks.indexOf('\n    );\n', deckStart));
 
     it('mounts the yield with the decks it unloads, and marks each deck so it can be found', () => {
         expect(app).toMatch(/useWebEngineYield\(\{ audioRef, audioContextRef, automix \}\);/);
@@ -229,4 +230,12 @@ describe('the decks in App', () => {
             expect(head).toMatch(/if \(isHifiRoute\(\)\) return;/);
         },
     );
+
+    it('is wired into App through AppScene', () => {
+        const scene = fs.readFileSync(path.resolve(__dirname, '../../../src/components/app/AppScene.tsx'), 'utf8');
+        expect(app).toMatch(/import AppScene from '\.\/components\/app\/AppScene';/);
+        expect(app).toMatch(/<AppScene/);
+        expect(app).toMatch(/audioDecksEvents=\{audioDecksEvents\}/);
+        expect(scene).toContain('<AudioDecks events={audioDecksEvents} playbackRoute={playbackRoute} />');
+    });
 });

@@ -2068,9 +2068,6 @@
     "@typescript-eslint/no-misused-promises": {
       "count": 25
     },
-    "@typescript-eslint/no-unnecessary-condition": {
-      "count": 2
-    },
     "@typescript-eslint/no-unnecessary-type-assertion": {
       "count": 1
     },
@@ -2084,7 +2081,7 @@
       "count": 1
     },
     "react-hooks/exhaustive-deps": {
-      "count": 12
+      "count": 11
     }
   },
   "src/bootstrap.tsx": {
@@ -2200,6 +2197,11 @@
     },
     "@typescript-eslint/no-unsafe-member-access": {
       "count": 4
+    }
+  },
+  "src/components/app/AppScene.tsx": {
+    "@typescript-eslint/no-unnecessary-condition": {
+      "count": 2
     }
   },
   "src/components/app/AppShell.tsx": {
