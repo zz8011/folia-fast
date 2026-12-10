@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, type DependencyList, type RefObject } from 'react';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 import { useFirstFrameDrawn } from '../styleTransition/firstFrame';
 
 // src/components/visualizer/pixi/pixiRuntimeHost.ts
@@ -108,7 +109,8 @@ export const useVisualizerPixiHost = <TRuntime, TSong>({
         if (!host) return undefined;
         let disposed = false;
         let createdRuntime: TRuntime | null = null;
-        let firstTick = 0;
+        // Only ever holds the one frame that reports the first frame drawn (below).
+        const firstTick = createFrameLoop();
         const abortController = new AbortController();
         signalRef.current = abortController.signal;
         onFailedRef.current?.(false);
@@ -125,7 +127,10 @@ export const useVisualizerPixiHost = <TRuntime, TSong>({
                 runtimeRef.current = runtime;
                 appliedSongRef.current = initialSong;
                 // Asked for after the ticker's, so it runs in the same frame, after the ticker has drawn.
-                firstTick = requestAnimationFrame(() => firstFrameDrawnRef.current());
+                firstTick.wake(() => {
+                    firstFrameDrawnRef.current();
+                    return false;
+                });
                 void drainSong();
             })
             .catch(error => {
@@ -138,7 +143,7 @@ export const useVisualizerPixiHost = <TRuntime, TSong>({
             });
         return () => {
             disposed = true;
-            cancelAnimationFrame(firstTick);
+            firstTick.dispose();
             abortController.abort();
             if (signalRef.current === abortController.signal) signalRef.current = null;
             appliedSongRef.current = null;

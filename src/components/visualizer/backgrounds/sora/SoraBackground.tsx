@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import type { MotionValue } from 'framer-motion';
 import type { Theme } from '../../../../types';
 import { parseColorChannels } from '../../../../utils/colorMix';
+import { createFrameLoop } from '../../../../core/render-host/index.ts';
 import { useBlendedColors } from '../useBlendedColors';
 
 // src/components/visualizer/backgrounds/sora/SoraBackground.tsx
@@ -123,7 +124,6 @@ function linkProgram(gl: SoraGl, vs: WebGLShader, fs: WebGLShader): WebGLProgram
 
 const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paused = false, blendMs = 0, blendProgress }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const animationRef = useRef<number | null>(null);
     const timeRef = useRef<number>(0);
     const invalidateRef = useRef<(() => void) | null>(null);
     // A new song's colours blend in where the host plays transitions: a second copy of the canvas for the
@@ -202,16 +202,11 @@ const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paus
         };
 
         let lastTimestamp: number | null = null;
-
         // While paused, render only when inputs or dimensions change.
-        const invalidate = () => {
-            if (animationRef.current === null) {
-                animationRef.current = requestAnimationFrame(render);
-            }
-        };
+        const frames = createFrameLoop();
+        const invalidate = () => { frames.wake(render); };
 
-        const render = (now: number) => {
-            animationRef.current = null;
+        const render = (now: number): boolean => {
             if (!pausedRef.current && lastTimestamp !== null) {
                 const delta = (now - lastTimestamp) / 1000;
                 timeRef.current += delta;
@@ -245,7 +240,7 @@ const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paus
 
             gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
 
-            if (!pausedRef.current) invalidate();
+            return !pausedRef.current;
         };
 
         const resizeObserver = new ResizeObserver(invalidate);
@@ -256,10 +251,7 @@ const SoraBackground: React.FC<SoraBackgroundProps> = ({ theme, isDaylight, paus
         return () => {
             invalidateRef.current = null;
             resizeObserver.disconnect();
-            if (animationRef.current !== null) {
-                cancelAnimationFrame(animationRef.current);
-                animationRef.current = null;
-            }
+            frames.dispose();
             gl.deleteProgram(program);
             gl.deleteBuffer(buffer);
             gl.deleteShader(vs);

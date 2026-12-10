@@ -5,6 +5,7 @@ import { DEFAULT_CADENZA_TUNING, Line } from '../../../types';
 import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
 import { colorWithAlpha, mixColors } from '../../../utils/colorMix';
+import { createFrameLoop } from '../../../core/render-host/index.ts';
 import { prepareActiveAndUpcoming, useVisualizerRuntime } from '../runtime';
 import { type VisualizerSharedProps } from '../definition';
 import VisualizerShell from '../VisualizerShell';
@@ -224,7 +225,6 @@ const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
         const overlay = overlayRef.current;
         if (!textCanvas || !lineLayer || !overlay || viewport.width <= 0 || viewport.height <= 0) return;
 
-        let frameId = 0;
         const textContext = textCanvas.getContext('2d');
         if (!textContext) return;
 
@@ -255,7 +255,8 @@ const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
         const byStatus: Record<'waiting' | 'passed' | 'active', WordPlacement[]> = { waiting: [], passed: [], active: [] };
         let frameNumber = 0;
 
-        const draw = () => {
+        // The first frame is drawn now, the rest one per animation frame.
+        const draw = (): boolean => {
             const now = performance.now();
             const dt = lastFrameTimeRef.current === null
                 ? 1 / 60
@@ -281,8 +282,7 @@ const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
                 lineLayer.style.transform = 'scale(1)';
                 lineLayer.style.perspective = '1000px';
                 clearOverlayWordNodes(overlayNodesRef.current);
-                frameId = window.requestAnimationFrame(draw);
-                return;
+                return true;
             }
 
             const time = currentTime.get();
@@ -483,12 +483,14 @@ const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
                 }
             });
 
-            frameId = window.requestAnimationFrame(draw);
+            return true;
         };
 
+        const frames = createFrameLoop();
         draw();
+        frames.wake(draw);
         return () => {
-            window.cancelAnimationFrame(frameId);
+            frames.dispose();
             fontSet?.removeEventListener('loadingdone', forgetAscents);
             lastFrameTimeRef.current = null;
             clearOverlayWordNodes(overlayNodesRef.current);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MotionValue } from 'framer-motion';
 import type { Line } from '../../types';
+import { createFrameLoop } from '../../core/render-host/index.ts';
 
 // src/components/visualizer/songHandover.ts
 // Shared "which song is actually on screen" gate for visualizers that rebuild something
@@ -207,10 +208,11 @@ export const useVisualizerSongCommit = ({
             return undefined;
         }
 
-        let raf = 0;
+        const frames = createFrameLoop();
         let sawPlaybackReset = false;
         const startWall = performance.now();
-        const watch = () => {
+        // One frame at a time until the watch settles; returning false is what ends it.
+        const watch = (): boolean => {
             const playbackTime = currentTime.get();
             if (!sawPlaybackReset && playbackTime < 1) sawPlaybackReset = true;
             const settled = isInstrumentalConfirmed(
@@ -222,12 +224,12 @@ export const useVisualizerSongCommit = ({
                 // can only be the outgoing song's, since a set of words for THIS one would have
                 // committed through the decision above long before the watch settled.
                 setCommitted({ seed, lines: EMPTY_COMMITTED_LINES, isInstrumental: true });
-                return;
+                return false;
             }
-            raf = requestAnimationFrame(watch);
+            return true;
         };
-        raf = requestAnimationFrame(watch);
-        return () => cancelAnimationFrame(raf);
+        frames.wake(watch);
+        return () => frames.dispose();
     }, [
         committedSeed,
         committedSignature,
