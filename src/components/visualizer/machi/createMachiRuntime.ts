@@ -566,8 +566,9 @@ export class MachiRuntime {
     }
 
     private resize(width: number, height: number) {
-        this.applySize(width, height);
+        // 先让 renderer 更新绘图缓冲，再让 post 跟着它读 getDrawingBufferSize()：顺序反了后处理会滞后一拍（启动糊屏）。
         this.host.setSize(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
+        this.applySize(width, height);
     }
 
     /** 画质设置 + 自动降级的格数 → 实际用的渲染参数。 */
@@ -671,8 +672,9 @@ export class MachiRuntime {
 
     private wake() {
         if (this.disposed || this.holding || this.fadePhase === 'building') return;
-        this.clock.resync();
-        this.host.wake(this.frame);
+        // 只有循环从空闲状态真正重启时才重同步时钟：已有 pending 帧的连续 wake（比如拖相机连发 change）
+        // 不再把 last 打回 -1，否则 tick 一直产出 0 delta，天气等氛围动画会卡住。
+        if (this.host.wake(this.frame)) this.clock.resync();
     }
 
     private readonly frame = (now: number): boolean => {

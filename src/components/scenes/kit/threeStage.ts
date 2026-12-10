@@ -5,7 +5,7 @@ import type { SceneContext, ScreenPoint, ScreenQuad, Vec3 } from '../definition'
 // 可选工具箱：给用 three.js 的场景一块画布（透明底、跟着盒子的大小、按画质档的分辨率倍数），
 // 和把世界坐标（米）投到盒子像素上的 project——场景每帧用它把荧幕四个角交给 ctx.surfaces.place。
 // 不用 three.js 的场景不碰这个文件；契约里没有 three.js 的类型。
-// 三个渲染器都收敛到这里的 createThreeRendererHost（町景、隐喻这类自带动画的 3D 可视化器用它的单一 rAF 循环，
+// 渲染器样板收敛到这里的 createThreeRendererHost（町景这类自带动画的 3D 可视化器用它的单一 rAF 循环，
 // 由宿主逐帧驱动的场景走 createThreeStage），着色器预编的工具也从町景搬来这里共用。
 
 export interface ThreeStageOptions {
@@ -55,15 +55,19 @@ export interface ThreeRendererHostOptions {
     pixelRatio?: number;
     /** 浏览器报 webglcontextlost（调用方重建宿主）。默认阻止浏览器回收上下文。 */
     onContextLost?: (event: Event) => void;
-    /** 画布尺寸变了（宿主已按新尺寸 setSize 前回调，调用方在这里同步自己的相机/目标）。 */
+    /** 画布尺寸变了（宿主已按新尺寸 setSize 更新绘图缓冲后回调，调用方在这里同步自己的相机/目标/后处理尺寸）。 */
     onResize?: (width: number, height: number) => void;
 }
 
 export interface ThreeRendererHost {
     renderer: THREE.WebGLRenderer;
     canvas: HTMLCanvasElement;
-    /** 排一帧（已排不重排）；onFrame 返回 true 就接着排下一帧，false 就停（下次 wake 再起）。 */
-    wake: (onFrame: (now: number) => boolean) => void;
+    /**
+     * 排一帧（已排不重排）；onFrame 返回 true 就接着排下一帧，false 就停（下次 wake 再起）。
+     * 返回 true 表示这次真的把循环从空闲状态叫醒了（之前没有已排的帧）；已有 pending 帧只去重，返回 false。
+     * 依赖方据此只在循环真正重启时做一次性同步（比如重同步时钟），避免连续 wake 反复打断。
+     */
+    wake: (onFrame: (now: number) => boolean) => boolean;
     /** 取消已排的帧。 */
     stop: () => void;
     setPixelRatio: (ratio: number) => void;
@@ -106,18 +110,20 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
         const entry = entries[0];
         const width = Math.max(1, Math.round(entry.contentRect.width));
         const height = Math.max(1, Math.round(entry.contentRect.height));
-        options.onResize?.(width, height);
+        // 先更新绘图缓冲，再回调依赖方：MachiPost.setSize() 读的是 getDrawingBufferSize()，后调会滞后一拍（启动糊屏）。
         renderer.setSize(width, height, false);
+        options.onResize?.(width, height);
     });
     observer.observe(container);
 
     let scheduled = false;
     let raf = 0;
     let onFrame: (now: number) => boolean = () => false;
-    const schedule = () => {
-        if (scheduled) return;
+    const schedule = (): boolean => {
+        if (scheduled) return false;
         scheduled = true;
         raf = requestAnimationFrame(tick);
+        return true;
     };
     const tick = (now: number) => {
         scheduled = false;
@@ -135,7 +141,7 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
         canvas,
         wake: next => {
             onFrame = next;
-            schedule();
+            return schedule();
         },
         stop,
         setPixelRatio: ratio => renderer.setPixelRatio(ratio),

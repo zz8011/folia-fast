@@ -16,6 +16,7 @@ interface FakeRenderer {
     params: FakeRendererParams;
     setPixelRatio: ReturnType<typeof vi.fn>;
     setSize: ReturnType<typeof vi.fn>;
+    getDrawingBufferSize: ReturnType<typeof vi.fn<() => { x: number; y: number }>>;
     setClearColor: ReturnType<typeof vi.fn>;
     dispose: ReturnType<typeof vi.fn>;
     forceContextLoss: ReturnType<typeof vi.fn>;
@@ -32,11 +33,17 @@ const madeRenderers: FakeRenderer[] = [];
 
 vi.mock('three', () => {
     const makeRenderer = (params: FakeRendererParams): FakeRenderer => {
+        let lastWidth = 0;
+        let lastHeight = 0;
         const renderer: FakeRenderer = {
             domElement: document.createElement('canvas'),
             params,
             setPixelRatio: vi.fn(),
-            setSize: vi.fn(),
+            setSize: vi.fn((width: number, height: number) => {
+                lastWidth = width;
+                lastHeight = height;
+            }),
+            getDrawingBufferSize: vi.fn(() => ({ x: lastWidth, y: lastHeight })),
             setClearColor: vi.fn(),
             dispose: vi.fn(),
             forceContextLoss: vi.fn(),
@@ -165,6 +172,26 @@ describe('createThreeRendererHost', () => {
         host.dispose();
     });
 
+    it('wake 幂等：空闲首次 wake 返回 true、pending 再 wake 返回 false、帧结束回到空闲后再 wake 返回 true', () => {
+        const raf = vi.mocked(globalThis.requestAnimationFrame);
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
+        const onFrame = vi.fn(() => false);
+        // 空闲：第一次 wake 真正重启循环。
+        expect(host.wake(onFrame)).toBe(true);
+        expect(raf).toHaveBeenCalledTimes(1);
+        // 已排帧：再次 wake 只去重，不重启。
+        expect(host.wake(onFrame)).toBe(false);
+        expect(raf).toHaveBeenCalledTimes(1);
+        // 帧执行完（onFrame 返回 false）回到空闲。
+        const tick = raf.mock.calls[0][0] as (now: number) => void;
+        tick(1);
+        expect(onFrame).toHaveBeenCalledWith(1);
+        // 空闲后再次 wake 返回 true，重新排帧。
+        expect(host.wake(onFrame)).toBe(true);
+        expect(raf).toHaveBeenCalledTimes(2);
+        host.dispose();
+    });
+
     it('contextLost：阻止默认、停掉循环、回调外面重建', () => {
         const caf = vi.mocked(globalThis.cancelAnimationFrame);
         const onContextLost = vi.fn();
@@ -187,6 +214,25 @@ describe('createThreeRendererHost', () => {
         observer.fire(320, 200);
         expect(onResize).toHaveBeenCalledWith(320, 200);
         expect(lastRenderer().setSize).toHaveBeenCalledWith(320, 200, false);
+        host.dispose();
+    });
+
+    it('resize：先更新绘图缓冲再回调 onResize（依赖方读到的尺寸不滞后一拍）', () => {
+        let renderer: FakeRenderer | null = null;
+        const setSizeCallsAtCallback: number[] = [];
+        const bufferAtCallback: { x: number; y: number }[] = [];
+        const host = createThreeRendererHost(document.createElement('div'), {
+            alpha: true,
+            onResize: () => {
+                setSizeCallsAtCallback.push(renderer!.setSize.mock.calls.length);
+                bufferAtCallback.push(renderer!.getDrawingBufferSize());
+            },
+        });
+        renderer = lastRenderer();
+        const observer = FakeResizeObserver.instances[0];
+        observer.fire(320, 200);
+        expect(setSizeCallsAtCallback).toEqual([1]);
+        expect(bufferAtCallback).toEqual([{ x: 320, y: 200 }]);
         host.dispose();
     });
 
