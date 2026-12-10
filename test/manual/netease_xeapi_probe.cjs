@@ -13,7 +13,7 @@ const COMPARE_HOST = 'interface3.music.163.com';
 const XEAPI_KEY_PATH = '/api/gorilla/anti/crawler/security/key/get';
 const NETEASE_USER_AGENT =
   'NeteaseMusic/9.1.65.240927161425(9001065);Dalvik/2.1.0 (Linux; U; Android 14; 23013RK75C Build/UKQ1.230804.001)';
-// 探测比的是不同网络路径的响应，请求头变了就没有可比性：这两个头沿用换掉 axios 之前它默认带上的值。
+// 探测比的是不同网络路径的响应，请求头变了就没有可比性：这两个头每条路径都固定成下面的值。
 const DEFAULT_HEADERS = {
   Accept: 'application/json, text/plain, */*',
   'Accept-Encoding': 'gzip, compress, deflate, br',
@@ -78,6 +78,20 @@ function generateProbeDeviceId() {
   return Array.from({ length: 52 }, () => crypto.randomInt(16).toString(16).toUpperCase()).join('');
 }
 
+/** 表单请求都带的头。 */
+function formHeaders() {
+  return {
+    'User-Agent': NETEASE_USER_AGENT,
+    'Content-Type': 'application/x-www-form-urlencoded',
+  };
+}
+
+/** 带 Cookie 的用例的请求头：Cookie 只从环境变量 NETEASE_PROBE_COOKIE 读，不写死在仓库里；没给就不带这个头。 */
+function cookieHeaders() {
+  const cookie = process.env.NETEASE_PROBE_COOKIE || '';
+  return { ...formHeaders(), ...(cookie ? { Cookie: cookie } : {}) };
+}
+
 function summarizeData(data) {
   if (!data || typeof data !== 'object') {
     return typeof data === 'string' ? data.slice(0, 240) : data;
@@ -123,7 +137,7 @@ function printResult(result) {
   console.log(`       error=${JSON.stringify(result.error)}`);
 }
 
-/** 像 axios 那样先解压再读 JSON：读不出 JSON 的原样当字符串交回，空体就是空串。 */
+/** 先按 Content-Encoding 解压再读 JSON：读不出 JSON 的原样当字符串交回，空体就是空串。 */
 function decodeBody(response, body) {
   const unzippers = {
     gzip: zlib.unzipSync,
@@ -144,8 +158,7 @@ function decodeBody(response, body) {
 }
 
 /**
- * 一次探测请求：状态码一律交回，不跟重定向、不走代理，从发出到收完受 timeoutMs 总时限约束
- * （对应换掉 axios 之前的 validateStatus: () => true / maxRedirects: 0 / proxy: false / timeout）。
+ * 一次探测请求：状态码一律交回，不跟重定向、不走代理，从发出到收完受 timeoutMs 总时限约束。
  * transport 只给单测换成 http.request，默认走 https。
  */
 function requestOnce({ transport = https.request, method, url, headers, body, agent, timeoutMs }) {
@@ -234,10 +247,7 @@ async function main() {
   console.log(`compareResolved=${compareIps.join(', ') || '(none)'}`);
   console.log('');
 
-  const baseHeaders = {
-    'User-Agent': NETEASE_USER_AGENT,
-    'Content-Type': 'application/x-www-form-urlencoded',
-  };
+  const baseHeaders = formHeaders();
 
   for (let round = 1; round <= options.repeat; round += 1) {
     if (options.repeat > 1) {
@@ -258,10 +268,7 @@ async function main() {
         method: 'POST',
         path: XEAPI_KEY_PATH,
         data: hostForm,
-        headers: {
-          ...baseHeaders,
-          Cookie: `deviceId=${encodeURIComponent(deviceId)}`,
-        },
+        headers: cookieHeaders(),
         timeoutMs: options.timeoutMs,
       },
       {
@@ -296,10 +303,7 @@ async function main() {
         method: 'POST',
         path: XEAPI_KEY_PATH,
         data: buildXeapiKeyForm(deviceId),
-        headers: {
-          ...baseHeaders,
-          Cookie: `deviceId=${encodeURIComponent(deviceId)}`,
-        },
+        headers: cookieHeaders(),
         timeoutMs: options.timeoutMs,
       });
     }
@@ -312,7 +316,7 @@ async function main() {
   }
 }
 
-module.exports = { requestOnce };
+module.exports = { cookieHeaders, requestOnce };
 
 if (require.main === module) {
   main()

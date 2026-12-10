@@ -1,11 +1,12 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { gzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // test/unit/manual/neteaseXeapiProbe.test.ts
-// netease xeapi 探测脚本换掉 axios 之后的那一次请求：状态码一律交回、总时限、网络错误原样抛出，
-// 以及响应体解压和 JSON 解读的边界。
+// netease xeapi 探测脚本的一次请求：状态码一律交回、总时限、网络错误原样抛出，以及响应体解压和 JSON 解读的边界；
+// 带 Cookie 的用例，Cookie 只从环境变量来。
 
 type ProbeOptions = {
     transport?: typeof httpRequest;
@@ -20,7 +21,8 @@ type ProbeResponse = { status: number | undefined; data: unknown };
 type Seen = { method: string | undefined; url: string | undefined; headers: IncomingHttpHeaders; body: string };
 type Handler = (request: IncomingMessage, response: ServerResponse) => void;
 
-const { requestOnce } = createRequire(import.meta.url)('../../manual/netease_xeapi_probe.cjs') as {
+const { cookieHeaders, requestOnce } = createRequire(import.meta.url)('../../manual/netease_xeapi_probe.cjs') as {
+    cookieHeaders: () => Record<string, string>;
     requestOnce: (options: ProbeOptions) => Promise<ProbeResponse>;
 };
 
@@ -119,5 +121,36 @@ describe('netease xeapi 探测脚本的一次请求', () => {
         await expect(probe({ method: 'GET', url: `${baseUrl}/gzip`, timeoutMs: 2000 })).resolves.toEqual({ status: 200, data: { code: 200 } });
         await expect(probe({ method: 'GET', url: `${baseUrl}/html`, timeoutMs: 2000 })).resolves.toEqual({ status: 200, data: '<html>busy</html>' });
         await expect(probe({ method: 'HEAD', url: `${baseUrl}/head`, timeoutMs: 2000 })).resolves.toEqual({ status: 200, data: '' });
+    });
+});
+
+describe('netease xeapi 探测脚本的 Cookie', () => {
+    afterEach(() => {
+        vi.unstubAllEnvs();
+    });
+
+    it('只从环境变量 NETEASE_PROBE_COOKIE 来：给了就带上，没给就不带这个头', async () => {
+        await listen((_request, response) => {
+            response.end('{}');
+        });
+        const send = (): Promise<ProbeResponse> => probe({ method: 'POST', url: `${baseUrl}/api/key`, headers: cookieHeaders(), body: '', timeoutMs: 2000 });
+
+        vi.stubEnv('NETEASE_PROBE_COOKIE', 'deviceId=abc');
+        await send();
+        expect(required(seen).headers.cookie).toBe('deviceId=abc');
+        expect(required(seen).headers['content-type']).toBe('application/x-www-form-urlencoded');
+
+        vi.stubEnv('NETEASE_PROBE_COOKIE', '');
+        await send();
+        expect(required(seen).headers.cookie).toBeUndefined();
+        expect(required(seen).headers['user-agent']).toContain('NeteaseMusic/');
+    });
+
+    it('探测脚本里没有写死的 Cookie', () => {
+        const source = readFileSync(new URL('../../manual/netease_xeapi_probe.cjs', import.meta.url), 'utf8');
+        // 发出去的 Cookie 头只能由 cookieHeaders() 从环境变量拼出来：源码里不许出现字面量形式的 Cookie 头，
+        // 也不许出现写死的 deviceId=…——探测用的设备号每次运行随机生成，写死的只会是抄来的真设备号。
+        expect(source).not.toMatch(/Cookie\s*[:=]\s*['"`]/);
+        expect(source).not.toMatch(/deviceId=\S/);
     });
 });

@@ -1,9 +1,7 @@
 'use strict';
 
 // sources/netease/main/networkErrorText.cjs
-// 宿主 shared/networkErrorText.cjs 的一份拷贝（音源模组不 import 宿主的代码），两边照样。
-// 网络错误文字的识别，Electron 主进程用；渲染进程用 shared/networkErrorText.mjs，两份内容须保持一致
-// （test/unit/shared/networkErrorText.test.ts 对照两份的输出）。
+// 网络错误文字的识别，本音源的主进程用（音源模组不 import 宿主的代码，所以自带一份）。
 // 网易上游 request 把 axios 的网络错误 reject 成 { status: 502, body: { code: 502, msg: err.message } }，丢了 err.code，
 // 只能按 Node 的错误文字认。
 

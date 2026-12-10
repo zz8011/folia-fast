@@ -61,8 +61,10 @@ export function createFrameClock(options: FrameClockOptions = {}): FrameClock {
     let lastDtMs = 0;
     let generation = 0;
     const cancel = (): void => {
-        if (handle !== null && caf) caf(handle);
+        // 先清句柄再取消：自定义的 caf 抛错时时钟也得回到没有挂帧的状态，不然 active 一直为真、之后的每一帧都被 schedule 去重掉。
+        const pending = handle;
         handle = null;
+        if (pending !== null) caf?.(pending);
     };
     const alive = (): void => {
         if (disposed) fail('clock.disposed', 'clock', 'disposed', 'dispose() 之后不能继续使用时钟', '重新 createFrameClock()');

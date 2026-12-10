@@ -3,32 +3,18 @@ import { describe, expect, it } from 'vitest';
 import * as esm from '../../../shared/lyricSegmentationPrompt.mjs';
 
 // test/unit/lyrics/lyricSegmentationPrompt.test.ts
-// The prompt exists twice: an .mjs for the browser client, Vercel and the Worker, and a .cjs for
-// Electron's main process — the same split shared/themeSanitizer already uses. Two copies can
-// drift, and drift here means the desktop build and the "run it yourself" path ask a model for
-// subtly different output, so the parity assertions below are the point of this file.
+// The prompt has one source. The browser client, the serverless handlers and the Worker import it as
+// ESM; Electron's CommonJS main process requires it (require(esm)). require(esm) only hands over the
+// exports it can name statically, so the first assertion is what keeps a changed export style from
+// leaving the desktop path with nothing.
 
-const cjs = createRequire(import.meta.url)('../../../shared/lyricSegmentationPrompt.cjs');
+const cjs = createRequire(import.meta.url)('../../../shared/lyricSegmentationPrompt.mjs');
 
 const LINES = ['我想要说的话', 'Hello, world', '世界。'];
 
-describe('lyric segmentation prompt parity', () => {
-    it('produces an identical system prompt in both module formats', () => {
-        expect(cjs.buildSegmentationSystemPrompt()).toBe(esm.buildSegmentationSystemPrompt());
-    });
-
-    it('produces an identical source prompt in both module formats', () => {
-        expect(cjs.buildSegmentationSourcePrompt(LINES)).toBe(esm.buildSegmentationSourcePrompt(LINES));
-    });
-
-    it('produces an identical manual prompt in both module formats', () => {
-        expect(cjs.buildSegmentationManualPrompt(LINES)).toBe(esm.buildSegmentationManualPrompt(LINES));
-    });
-
-    it('shares one schema, name and delimiter', () => {
-        expect(cjs.SEGMENTATION_JSON_SCHEMA).toEqual(esm.SEGMENTATION_JSON_SCHEMA);
-        expect(cjs.SEGMENTATION_SCHEMA_NAME).toBe(esm.SEGMENTATION_SCHEMA_NAME);
-        expect(cjs.SEGMENTATION_DELIMITER).toBe(esm.SEGMENTATION_DELIMITER);
+describe('lyric segmentation prompt across module systems', () => {
+    it('hands the main process every export the ESM side has', () => {
+        expect(Object.keys(cjs).sort()).toEqual(Object.keys(esm).sort());
     });
 });
 

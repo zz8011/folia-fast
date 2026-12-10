@@ -525,6 +525,33 @@ describe('FrameClock 单一 rAF 与单调围栏', () => {
         expect(fake.activeCount).toBe(0);
     });
 
+    it('caf 抛错：stop 照样清掉句柄，错误冒出去之后时钟还能重新起', () => {
+        const fake = createFakeRaf();
+        let exploding = true;
+        const clock = createFrameClock({
+            raf: fake.raf,
+            caf: (handle) => {
+                if (exploding) throw new Error('caf exploded');
+                fake.caf(handle);
+            },
+        });
+        let delivered = 0;
+        clock.start(() => { delivered += 1; });
+        expect(() => clock.stop()).toThrow('caf exploded');
+        // 句柄要是还留着，active 会一直是真，之后的每一帧都被 schedule 当成「已有帧」去重掉，时钟再也不走。
+        expect(clock.active).toBe(false);
+        expect(clock.getTelemetry().active).toBe(false);
+
+        clock.start();
+        // 浏览器已经出队的帧取消不掉：旧一轮迟到的回调照常跑，不碰新一轮。
+        fake.tick(0);
+        fake.tick(17);
+        expect(delivered).toBe(1);
+        expect(fake.activeCount).toBe(1);
+        exploding = false;
+        clock.dispose();
+    });
+
     it('144Hz 限 60FPS 保留余数，1 秒跑满 >= 58 帧而非 48 帧', () => {
         const fake = createFakeRaf();
         const clock = createFrameClock({ raf: fake.raf, caf: fake.caf, targetFps: 60 });
@@ -814,7 +841,7 @@ describe('Tracer Bullet 与量级守卫', () => {
         backend.dispose();
     });
 
-    it('生产文件零三方依赖且总量 <= 1122 LOC', () => {
+    it('生产文件零三方依赖且总量 <= 1124 LOC', () => {
         const dir = new URL('../../../../src/core/render-host/', import.meta.url);
         const files = readdirSync(dir).filter((name) => name.endsWith('.ts'));
         expect(files.sort()).toEqual(['backend.ts', 'caps.ts', 'frameLoop.ts', 'index.ts', 'machiEffect.ts', 'registry.ts']);
@@ -826,7 +853,7 @@ describe('Tracer Bullet 与量级守卫', () => {
             expect(source).not.toMatch(/require\(\s*['"](?:three|pixi\.js|twgl\.js|react|zustand)/);
         }
         console.log(`[render-host] production LOC: ${loc}`);
-        expect(loc).toBeLessThanOrEqual(1122);
+        expect(loc).toBeLessThanOrEqual(1124);
         expect(fileURLToPath(dir)).toContain('src/core/render-host');
     });
 });

@@ -22,7 +22,7 @@ UI / hooks / stores / app services
 
 登录的分工：provider 把后端的回答翻成 `LoginState`。失败带着平台的原话（`message`）和事实（`failure`：码、原话、HTTP 状态、要等多久，或者直接点名的情况，比如 QQ 的登录设备超限 `device-limit`）；这一次检查在网络这一层没拿到回答、码在平台那边还有效时标 `transient`，登录接着检查。要码与生成二维码拿不到 key / 图片时直接抛错，不交出空值。情况怎么分在 `login/loginFailureCase.ts`，平台自己的码是什么意思由它的 `describeLoginFailure` 说。登录失败后由登录调用一次 `omni.runLoginSelfCheck` 主动自检（平台的 `auth@1.runLoginSelfCheck`，例如 `sources/netease/core/neteaseSelfCheck.ts`），结果进诊断报告；`omni.getLoginDiagnostics` 的 provider 段每一行都由 `login/loginDiagnosticReport.ts` 的 `diagnosticLine` 写，放进去的文字先洗过：登录凭据、IP 和账号不进报告。
 
-网易扫码轮询（`/login/qr/check`）在桌面端由本地服务换掉的 `login_qr_check` 处理（`sources/netease/main/neteaseApiStartup.cjs` 的 `createLoginQrCheck`）：上游原版请求被拒时只回 `404 Not Found`，换掉以后页面拿到网易云真正回的 `{ code, msg }`。扫码的要码与轮询遇到网络层失败时重发一次（同一文件的 `withQrNetworkRetry`）。识别网络层失败用 `shared/networkErrorText`（`.mjs` 给渲染进程，`.cjs` 给主进程，内容一致）。
+网易扫码轮询（`/login/qr/check`）在桌面端由本地服务换掉的 `login_qr_check` 处理（`sources/netease/main/neteaseApiStartup.cjs` 的 `createLoginQrCheck`）：上游原版请求被拒时只回 `404 Not Found`，换掉以后页面拿到网易云真正回的 `{ code, msg }`。扫码的要码与轮询遇到网络层失败时重发一次（同一文件的 `withQrNetworkRetry`）。识别网络层失败用音源自带的 `main/networkErrorText.cjs`（音源模组不 import 宿主的代码）。
 
 要地址、读集合没有成功时，失败分成有名字的情况（`failure/onlineFailureCase.ts`，不认识任何平台；平台自己的码是什么意思由它的 `describeFailure` 说），提示条按情况说发生了什么、该做什么，再引平台的原话（`failure/onlineFailureTexts.ts`）。要地址连不上时先自己再要两次（到了时限的请求只再要一次），并提示正在重试；平台要求稍后再试而说了等多久时，到点之前这个平台的地址点歌和预取都不再去要；没说多久、或平台的服务出了错（5xx）时只让预取先停 30 秒（`failure/onlineRequestCooldown.ts`）。播放时失败只按情况说，从不回写歌曲的可用性、预取或缓存。
 

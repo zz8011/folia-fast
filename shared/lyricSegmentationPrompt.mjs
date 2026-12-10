@@ -1,8 +1,8 @@
 // shared/lyricSegmentationPrompt.mjs
-// Lyric word-segmentation prompt and response parser, shared by the ESM runtimes:
-// the browser client (which shows the prompt for the copy-and-paste path), the Vercel
-// handler, and the Cloudflare Worker. Mirrored verbatim in the .cjs file for Electron's
-// main process; test/unit/lyrics/lyricSegmentationPrompt.test.ts asserts the two agree.
+// Lyric word-segmentation prompt and response parser, the single source for every runtime: the
+// browser client (which shows the prompt for the copy-and-paste path), the Vercel handler and the
+// Cloudflare Worker import it as ESM; Electron's CommonJS main process requires it (require(esm)).
+// That is why nothing in this module's graph may use top-level await, which require(esm) cannot load.
 
 // The word boundary marker in the plain-text exchange format. Kept in sync with
 // SEGMENTATION_DELIMITER in src/utils/lyrics/lyricSegmentationRecord.ts.

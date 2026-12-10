@@ -1174,14 +1174,6 @@
       "count": 103
     }
   },
-  "shared/lyricSegmentationPrompt.cjs": {
-    "@stylistic/indent": {
-      "count": 186
-    },
-    "@stylistic/quotes": {
-      "count": 1
-    }
-  },
   "shared/lyricSegmentationPrompt.mjs": {
     "@stylistic/indent": {
       "count": 186
@@ -1192,14 +1184,6 @@
       "count": 207
     }
   },
-  "shared/networkErrorText.cjs": {
-    "@stylistic/indent": {
-      "count": 2
-    },
-    "@stylistic/quotes": {
-      "count": 1
-    }
-  },
   "shared/openAICompatibleRequest.mjs": {
     "@stylistic/indent": {
       "count": 75
@@ -1208,14 +1192,6 @@
   "shared/realecoReleaseMetadata.cjs": {
     "@stylistic/indent": {
       "count": 17
-    }
-  },
-  "shared/themeSanitizer.cjs": {
-    "@stylistic/indent": {
-      "count": 90
-    },
-    "@stylistic/quotes": {
-      "count": 1
     }
   },
   "shared/themeSanitizer.mjs": {
@@ -12503,11 +12479,6 @@
   },
   "test/unit/shared/customSelect.test.ts": {
     "@typescript-eslint/consistent-type-imports": {
-      "count": 1
-    }
-  },
-  "test/unit/shared/networkErrorText.test.ts": {
-    "@typescript-eslint/no-require-imports": {
       "count": 1
     }
   },
