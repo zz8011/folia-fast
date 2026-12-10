@@ -39,6 +39,8 @@ export interface ThreeRendererHostOptions {
     antialias?: boolean;
     /** 模板缓冲。默认 false（町景等只走深度/颜色的画布用不上）。 */
     stencil?: boolean;
+    /** 深度缓冲。默认 true；只画全屏 quad、自己管理离屏目标的画布（隐喻）关掉它省一块缓冲。 */
+    depth?: boolean;
     powerPreference?: 'high-performance' | 'default' | 'low-power';
     /** 阴影贴图类型；不设则用 three 的默认。 */
     shadowMapType?: THREE.WebGLRenderer['shadowMap']['type'];
@@ -80,6 +82,7 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
     const renderer = new THREE.WebGLRenderer({
         alpha: options.alpha,
         antialias: options.antialias ?? true,
+        depth: options.depth ?? true,
         powerPreference: options.powerPreference ?? 'high-performance',
         stencil: options.stencil ?? false,
     });
@@ -99,7 +102,12 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
     canvas.style.display = 'block';
     container.appendChild(canvas);
 
+    // dispose 之后还有迟到的事（已经排进队列的 ResizeObserver、刚丢掉的上下文、外面多调的一次 setSize）
+    // 不能再碰 renderer：context 已经 forceContextLoss 交还，再 setSize / render 会 use-after-dispose。
+    let disposed = false;
+
     const onContextLost = (event: Event) => {
+        if (disposed) return;
         event.preventDefault();
         stop();
         options.onContextLost?.(event);
@@ -107,7 +115,10 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
     canvas.addEventListener('webglcontextlost', onContextLost);
 
     const observer = new ResizeObserver(entries => {
-        const entry = entries[0];
+        if (disposed) return;
+        // 观察器可能发回空数组（元素已不在文档里）：没有这一条就跳过，不碰 renderer。
+        const entry = entries.at(0);
+        if (!entry) return;
         const width = Math.max(1, Math.round(entry.contentRect.width));
         const height = Math.max(1, Math.round(entry.contentRect.height));
         // 先更新绘图缓冲，再回调依赖方：MachiPost.setSize() 读的是 getDrawingBufferSize()，后调会滞后一拍（启动糊屏）。
@@ -140,13 +151,22 @@ export const createThreeRendererHost = (container: HTMLElement, options: ThreeRe
         renderer,
         canvas,
         wake: next => {
+            if (disposed) return false;
             onFrame = next;
             return schedule();
         },
         stop,
-        setPixelRatio: ratio => renderer.setPixelRatio(ratio),
-        setSize: (width, height) => renderer.setSize(width, height, false),
+        setPixelRatio: ratio => {
+            if (disposed) return;
+            renderer.setPixelRatio(ratio);
+        },
+        setSize: (width, height) => {
+            if (disposed) return;
+            renderer.setSize(width, height, false);
+        },
         dispose: () => {
+            if (disposed) return;
+            disposed = true;
             stop();
             observer.disconnect();
             canvas.removeEventListener('webglcontextlost', onContextLost);

@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 type FakeRendererParams = {
     alpha: boolean;
     antialias: boolean;
+    depth: boolean;
     powerPreference: string;
     stencil: boolean;
 };
@@ -100,6 +101,9 @@ class FakeResizeObserver {
     fire(width: number, height: number) {
         this.callback([{ contentRect: { width, height } }]);
     }
+    fireEmpty() {
+        this.callback([]);
+    }
 }
 
 const lastRenderer = (): FakeRenderer => madeRenderers[madeRenderers.length - 1];
@@ -128,7 +132,7 @@ describe('createThreeRendererHost', () => {
             pixelRatio: 2,
         });
         const renderer = lastRenderer();
-        expect(renderer.params).toEqual({ alpha: true, antialias: false, powerPreference: 'high-performance', stencil: false });
+        expect(renderer.params).toEqual({ alpha: true, antialias: false, depth: true, powerPreference: 'high-performance', stencil: false });
         expect(renderer.shadowMap.type).toBe(THREE.PCFShadowMap);
         expect(renderer.shadowMap.autoUpdate).toBe(false);
         expect(renderer.info.autoReset).toBe(false);
@@ -144,8 +148,14 @@ describe('createThreeRendererHost', () => {
         createThreeRendererHost(document.createElement('div'), { alpha: false });
         const renderer = lastRenderer();
         expect(renderer.params.antialias).toBe(true);
+        expect(renderer.params.depth).toBe(true);
         expect(renderer.params.stencil).toBe(false);
         expect(renderer.params.powerPreference).toBe('high-performance');
+    });
+
+    it('隐喻预设：关深度、关抗锯齿、带 alpha，走同一个宿主', () => {
+        createThreeRendererHost(document.createElement('div'), { alpha: true, antialias: false, depth: false, stencil: false });
+        expect(lastRenderer().params).toEqual({ alpha: true, antialias: false, depth: false, powerPreference: 'high-performance', stencil: false });
     });
 
     it('单一 rAF 循环：wake 排一帧，stop 取消，onFrame 返回 true 续排、false 停住', () => {
@@ -236,6 +246,16 @@ describe('createThreeRendererHost', () => {
         host.dispose();
     });
 
+    it('resize：空 entries（观察器发回的兜底）不碰 renderer、不回调', () => {
+        const onResize = vi.fn();
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true, onResize });
+        const observer = FakeResizeObserver.instances[0];
+        expect(() => observer.fireEmpty()).not.toThrow();
+        expect(onResize).not.toHaveBeenCalled();
+        expect(lastRenderer().setSize).not.toHaveBeenCalled();
+        host.dispose();
+    });
+
     it('dispose：停循环、断开观察、交还上下文、摘画布', () => {
         const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
         const renderer = lastRenderer();
@@ -245,6 +265,45 @@ describe('createThreeRendererHost', () => {
         expect(renderer.dispose).toHaveBeenCalledTimes(1);
         expect(renderer.forceContextLoss).toHaveBeenCalledTimes(1);
         expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('dispose 幂等：重复 dispose 不再交还上下文、不再摘画布', () => {
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
+        const renderer = lastRenderer();
+        const removeSpy = vi.spyOn(renderer.domElement, 'remove');
+        host.dispose();
+        host.dispose();
+        expect(renderer.dispose).toHaveBeenCalledTimes(1);
+        expect(renderer.forceContextLoss).toHaveBeenCalledTimes(1);
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('use-after-dispose 防护：dispose 后 wake 返回 false 不排帧、setSize 不碰 renderer', () => {
+        const raf = vi.mocked(globalThis.requestAnimationFrame);
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true });
+        const renderer = lastRenderer();
+        host.dispose();
+        raf.mockClear();
+        renderer.setSize.mockClear();
+        expect(host.wake(() => true)).toBe(false);
+        expect(raf).not.toHaveBeenCalled();
+        host.setSize(320, 200);
+        expect(renderer.setSize).not.toHaveBeenCalled();
+        host.setPixelRatio(2);
+        expect(renderer.setPixelRatio).not.toHaveBeenCalled();
+    });
+
+    it('use-after-dispose 防护：迟到的 ResizeObserver 与 contextLost 直接短路', () => {
+        const onResize = vi.fn();
+        const onContextLost = vi.fn();
+        const host = createThreeRendererHost(document.createElement('div'), { alpha: true, onResize, onContextLost });
+        const observer = FakeResizeObserver.instances[0];
+        host.dispose();
+        observer.fire(320, 200);
+        expect(onResize).not.toHaveBeenCalled();
+        const event = new Event('webglcontextlost', { cancelable: true });
+        host.canvas.dispatchEvent(event);
+        expect(onContextLost).not.toHaveBeenCalled();
     });
 });
 
