@@ -55,13 +55,14 @@ import {
     type MetaphorShape,
 } from './metaphorShapes';
 import type { MetaphorTuning } from './types';
+import { createThreeRendererHost, type ThreeRendererHost } from '../../scenes/kit/threeStage';
 
 // src/components/visualizer/metaphor/createMetaphorRuntime.ts
 // 隐喻的运行时：一个 three.js 的 WebGL 上下文，建一次；换歌、换主题、换设置、暂停都就地推给它（外壳用 useVisualizerPixiHost 托管）。
 // 每帧两遍：字形和融球用加法混合画进墨场（半浮点离屏图），再全屏显影成纸、墨、网点和颗粒（metaphorShaders.ts）。
 // 画什么只由播放时间决定：分镜表（metaphorProgram.ts）说这一刻是哪个 cue、哪个镜头，镜头的机位由 metaphorCamera.ts 算。
 // 一个 cue 一套东西（排版、图集、几何、融球规划、线稿和版面），按需建、提前一个备好，只留当前的和相邻的。
-// 自己的 requestAnimationFrame 循环（全局限帧已经管着它）；暂停时不跑，拖进度时由外壳补一帧。时间只在循环里读 currentTime，不进 React。
+// 帧由共享宿主 createThreeRendererHost 的单一 rAF 循环排（requestFrame 经 host.wake 去重）；暂停时不排，拖进度时由外壳补一帧。时间只在帧里读 currentTime，不进 React。
 
 export interface MetaphorSong {
     seed: string | number;
@@ -149,6 +150,7 @@ const additive = (material: THREE.ShaderMaterial) => {
 };
 
 export class MetaphorRuntime {
+    private readonly host: ThreeRendererHost;
     private readonly renderer: THREE.WebGLRenderer;
     private readonly fieldTarget: THREE.WebGLRenderTarget;
     private readonly fieldScene = new THREE.Scene();
@@ -165,7 +167,6 @@ export class MetaphorRuntime {
     private readonly glyphs: MetaphorGlyphSource;
     private readonly sets = new Map<number, MetaphorSet>();
     private readonly fx: MetaphorTransitionFx = { flood: 0 };
-    private readonly resizeObserver: ResizeObserver;
     private program: MetaphorProgram;
     private shown: MetaphorSet | null = null;
     private song: MetaphorSong;
@@ -182,7 +183,6 @@ export class MetaphorRuntime {
     private pixelRatio = 1;
     /** 摆线稿时用的宽高比。 */
     private layoutAspect = 1.6;
-    private raf = 0;
     private disposed = false;
     /** 音量 0..1（起音快、释放慢）；见过大于 1 的值就按 0..255 换算（主播放器是 0..255，预览是 0..1）。 */
     private audio = 0;
@@ -232,12 +232,22 @@ export class MetaphorRuntime {
         this.fontReady = this.glyphs.fontReady();
         this.program = this.compile();
 
-        this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: options.seeThrough, depth: false, stencil: false, powerPreference: 'high-performance' });
+        // 渲染器与它自己的单一 rAF 循环、尺寸观察、上下文丢失、释放都收敛到共享的 threeStage 宿主（消灭独立 WebGLRenderer）。
+        // 全屏着色器没有 MSAA，画布本身不开抗锯齿；两张离屏墨场（RGBA 与 tint）自己管理，主画布不用深度缓冲。
+        this.host = createThreeRendererHost(options.host, {
+            alpha: options.seeThrough,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            checkShaderErrors: import.meta.env.DEV,
+            onContextLost: () => this.options.onContextLost(),
+            onResize: this.onResize,
+        });
+        this.renderer = this.host.renderer;
         this.renderer.autoClear = false;
-        this.renderer.debug.checkShaderErrors = import.meta.env.DEV;
         const canvas = this.renderer.domElement;
-        canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;visibility:hidden';
-        options.host.appendChild(canvas);
+        // 第一帧画好之前不露出来（create 里画完才摘掉）。
+        canvas.style.visibility = 'hidden';
 
         // 墨场要能加过 1（几个融球叠在一起）：半浮点；这台机器画不了半浮点时退回 8 位，叠多了会封顶，画面只是略平
         const floatTarget = this.renderer.extensions.has('EXT_color_buffer_float') || this.renderer.extensions.has('EXT_color_buffer_half_float');
@@ -313,10 +323,7 @@ export class MetaphorRuntime {
 
         this.applyPalette();
 
-        canvas.addEventListener('webglcontextlost', this.handleContextLost);
         document.fonts.addEventListener('loadingdone', this.handleFontsLoaded);
-        this.resizeObserver = new ResizeObserver(() => this.resize());
-        this.resizeObserver.observe(options.host);
         this.resize();
 
         // 先建的那个占着（播放页的）：设置窗口的小图后建后拆，不抢也不拆掉它
@@ -384,19 +391,18 @@ export class MetaphorRuntime {
         this.requestFrame();
     }
 
-    /** 补画一帧（暂停时拖进度）；在跑循环时什么都不做。 */
+    /** 补画一帧（暂停时拖进度）；在跑循环时什么都不做（宿主 wake 去重）。 */
     requestFrame() {
-        if (!this.raf && !this.disposed) this.raf = requestAnimationFrame(this.frame);
+        if (this.disposed) return;
+        this.host.wake(this.frame);
     }
 
     destroy() {
         if (this.disposed) return;
         this.disposed = true;
-        cancelAnimationFrame(this.raf);
-        this.resizeObserver.disconnect();
+        // 先停掉宿主循环再拆几何：拆到一半的帧不能再进来（宿主 dispose 也会停，这里提前一步）。
+        this.host.stop();
         document.fonts.removeEventListener('loadingdone', this.handleFontsLoaded);
-        const canvas = this.renderer.domElement;
-        canvas.removeEventListener('webglcontextlost', this.handleContextLost);
         this.clearSets();
         this.shapeGeometry.dispose();
         this.developGeometry.dispose();
@@ -404,18 +410,9 @@ export class MetaphorRuntime {
         this.shapeMaterial.dispose();
         this.developMaterial.dispose();
         this.fieldTarget.dispose();
-        this.renderer.dispose();
-        this.renderer.forceContextLoss();
-        canvas.remove();
+        this.host.dispose();
         if (import.meta.env.DEV && window.__metaphorDebug?.runtime === this) delete window.__metaphorDebug;
     }
-
-    private handleContextLost = (event: Event) => {
-        event.preventDefault();
-        if (this.disposed) return;
-        cancelAnimationFrame(this.raf);
-        this.options.onContextLost();
-    };
 
     // 别的字体加载完也会触发：只在主题字体刚变成可用时重排（之前画的是回退字体）
     private handleFontsLoaded = () => {
@@ -461,17 +458,22 @@ export class MetaphorRuntime {
         (uniforms.uTone.value as THREE.Vector3).fromArray(palette.tone);
     }
 
-    private resize() {
+    /** 宿主画布尺寸变了：先更新绘图缓冲（宿主已 setSize），这里按新尺寸同步墨场、显影参数与镜头。 */
+    private readonly onResize = (width: number, height: number) => {
+        this.resize(width, height);
+    };
+
+    private resize(width = this.options.host.clientWidth, height = this.options.host.clientHeight) {
         // 量排版尺寸，不量 getBoundingClientRect：样式小图把大舞台缩小了画，量到的会是缩小后的尺寸
-        const { clientWidth: width, clientHeight: height } = this.options.host;
         if (width < 1 || height < 1) return;
         const pixelRatio = resolveLyricPixelRatio(Math.min(2, window.devicePixelRatio || 1), this.renderScale);
         if (width === this.width && height === this.height && pixelRatio === this.pixelRatio) return;
         this.width = width;
         this.height = height;
         this.pixelRatio = pixelRatio;
-        this.renderer.setPixelRatio(pixelRatio);
-        this.renderer.setSize(width, height, false);
+        // 先 setPixelRatio 再 setSize：绘图缓冲按新的像素比来；随后 fieldTarget / uRes 才跟着它走。
+        this.host.setPixelRatio(pixelRatio);
+        this.host.setSize(width, height);
         const pixelWidth = Math.max(1, Math.round(width * pixelRatio));
         const pixelHeight = Math.max(1, Math.round(height * pixelRatio));
         this.fieldTarget.setSize(pixelWidth, pixelHeight);
@@ -774,10 +776,10 @@ export class MetaphorRuntime {
         this.renderer.render(this.developScene, this.developCamera);
     }
 
-    private frame = () => {
-        this.raf = 0;
-        if (this.disposed) return;
+    /** 宿主循环的一帧：画完返回要不要接着排下一帧（暂停或调试钉住时停下，等 requestFrame 再起）。 */
+    private readonly frame = (): boolean => {
+        if (this.disposed) return false;
         this.render();
-        if (!this.paused && this.debugTime === null) this.raf = requestAnimationFrame(this.frame);
+        return !this.paused && this.debugTime === null;
     };
 }
