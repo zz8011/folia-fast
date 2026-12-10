@@ -4,13 +4,15 @@ import { describe, expect, it } from 'vitest';
 
 // test/unit/hifi/hifiVolumePreview.test.ts
 // The volume a slider previews while it is dragged reaches mpv on the HiFi route with software volume
-// on: App's handlePreviewVolume hands it to hifiEngine.configure through selectHifiEngineConfig (the
+// on: the app's useVolumePreview hands it to hifiEngine.configure through selectHifiEngineConfig (the
 // engine skips a config it already has). Without it the drag was silent on HiFi, and only the release
-// changed the level. Read from App.tsx: App cannot be mounted in a unit test.
+// changed the level. Read from useVolumePreview.ts: App cannot be mounted in a unit test.
 
+const hookPath = path.resolve(__dirname, '../../../src/components/app/hifi/useVolumePreview.ts');
+const hook = fs.readFileSync(hookPath, 'utf8');
+const start = hook.indexOf('useCallback((val: number) => {');
+const preview = hook.slice(start, hook.indexOf('}, [isMuted, syncOutputGain, pendingVolumePreviewRef, volumePreviewFrameRef]);', start) + 80);
 const app = fs.readFileSync(path.resolve(__dirname, '../../../src/App.tsx'), 'utf8');
-const start = app.indexOf('const handlePreviewVolume = useCallback(');
-const preview = app.slice(start, app.indexOf('\n    }, [', start) + 40);
 
 describe('App handlePreviewVolume on the HiFi route', () => {
     it('is found', () => {
@@ -26,11 +28,16 @@ describe('App handlePreviewVolume on the HiFi route', () => {
     });
 
     it('reads the mute it was built with', () => {
-        expect(preview).toMatch(/\}, \[isMuted, syncOutputGain\]\);/);
+        expect(preview).toMatch(/\[isMuted, syncOutputGain, pendingVolumePreviewRef, volumePreviewFrameRef\]\);/);
     });
 
     it('imports what it calls', () => {
-        expect(app).toMatch(/import \{ hifiEngine \} from '\.\/services\/hifi\/hifiEngine';/);
-        expect(app).toMatch(/import \{ selectHifiEngineConfig, useHifiSettingsStore \} from '\.\/stores\/useHifiSettingsStore';/);
+        expect(hook).toMatch(/import \{ hifiEngine \} from '\.\.\/\.\.\/\.\.\/services\/hifi\/hifiEngine';/);
+        expect(hook).toMatch(/import \{ selectHifiEngineConfig, useHifiSettingsStore \} from '\.\.\/\.\.\/\.\.\/stores\/useHifiSettingsStore';/);
+    });
+
+    it('is wired into App', () => {
+        expect(app).toMatch(/import \{ useVolumePreview \} from '\.\/components\/app\/hifi\/useVolumePreview';/);
+        expect(app).toMatch(/const handlePreviewVolume = useVolumePreview\(\{/);
     });
 });
