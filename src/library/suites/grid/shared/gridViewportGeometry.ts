@@ -79,7 +79,10 @@ export const findGridNeighborIndex = (
     focusedIndex: number,
     key: string,
 ): number => {
-    const current = coords[focusedIndex];
+    // 下标越界时取出来的是 undefined，而下标访问的类型里没有它：这里把真实类型标回去。
+    const current = coords[focusedIndex] as (typeof coords)[number] | undefined;
+    // 焦点下标越界（指向已经不在的一张）就没有起点：哪也不去，而不是读它时抛错。
+    if (!current) return focusedIndex;
     let bestNextIndex = focusedIndex;
     let minDist = Infinity;
 

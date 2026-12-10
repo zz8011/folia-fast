@@ -6,7 +6,7 @@ import GridPanelToggleIndicator from '../shared/GridPanelToggleIndicator';
 import { useTranslation } from 'react-i18next';
 import { Theme } from '../../../../types';
 import { useFoliaHexViewport } from '../shared/useFoliaHexViewport';
-import { pickGridBreakpointTier } from '../shared/gridCardLayout';
+import { pickGridBreakpointTier, type GridBreakpointTiers, type GridCardBox } from '../shared/gridCardLayout';
 import { findGridNeighborIndex, isKeyboardHandledByTarget, resolveGridDragBounds, resolveGridRenderRing } from '../shared/gridViewportGeometry';
 import { useGridContainerSize, useGridWheelTargetSync } from '../shared/useGridViewport';
 import { SidePanelList, CollectionListItem } from '../../../../components/shared/SidePanelList';
@@ -251,8 +251,9 @@ const MapCard = React.memo<{
 );
 
 // Card box and hex spacing per container-width breakpoint, at the shared cut points: the map's
-// cards are landscape, so its own table carries only the box and the spacing.
-const GRID_MAP_BOXES = [
+// cards are portrait but shorter than the library's, so it carries its own table, with only the box
+// and the spacing.
+const GRID_MAP_BOXES: GridBreakpointTiers<GridCardBox & { maxDistance: number }> = [
     { cardWidth: 180, cardHeight: 250, spacingX: 205, spacingY: 240, maxDistance: 420 },
     { cardWidth: 220, cardHeight: 290, spacingX: 250, spacingY: 280, maxDistance: 500 },
     { cardWidth: 250, cardHeight: 330, spacingX: 285, spacingY: 320, maxDistance: 580 },

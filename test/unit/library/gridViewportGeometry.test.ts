@@ -114,6 +114,13 @@ describe('findGridNeighborIndex', () => {
         expect(findGridNeighborIndex([coords[0], coords[1]], 0, 'ArrowRight')).toBe(0);
         expect(findGridNeighborIndex([POINT], 0, 'ArrowDown')).toBe(0);
     });
+
+    it('焦点下标指着一张已经不在的卡（越界）：哪也不去，原下标照原返回，不抛错', () => {
+        // 右边明明有一张可以去，也不去：起点没了就不找。
+        expect(findGridNeighborIndex([POINT, { baseX: 205, baseY: 0 }], 7, 'ArrowRight')).toBe(7);
+        expect(findGridNeighborIndex(coords, -1, 'ArrowDown')).toBe(-1);
+        expect(findGridNeighborIndex([], 0, 'ArrowUp')).toBe(0);
+    });
 });
 
 describe('isKeyboardHandledByTarget', () => {
