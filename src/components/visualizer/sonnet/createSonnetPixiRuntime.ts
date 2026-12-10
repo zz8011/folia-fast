@@ -91,8 +91,8 @@ export interface SonnetRuntimeOptions extends PixiStageOptions {
 }
 
 /**
- * 渲染器实际用的 resolution：`textureResolution` 是样式原来的像素密度（base），乘上分辨率倍数（#929）
- * 后再吸附到纹理池档位。吸附随视口变，所以 resize 和倍数变化时都要重算。
+ * 渲染器实际用的 resolution：样式的像素密度（`textureResolution`）乘上用户选的分辨率倍数，再吸附到纹理池档位。
+ * 吸附随视口变，所以 resize 和倍数变化时都要重算。
  */
 const resolveSonnetRenderResolution = (
     width: number,
@@ -161,7 +161,7 @@ export class SonnetPixiRuntime extends PixiSceneRuntime<SonnetRuntimeOptions, So
         // With post-processing the scene is drawn into the filter's own multisampled target and
         // the canvas only gets the filtered picture and the frame marks: its 4-sample buffers
         // would cost about 190 MB of video memory for those. The marks' edges are then not
-        // smoothed. That is the default; the 抗锯齿 setting (#929) can force it either way, and
+        // smoothed. That is the default; the 抗锯齿 setting can force it either way, and
         // the resolved value is part of the host's rebuild key, so a change applies.
         const { pixi, app } = await createPixiStageApp('Sonnet', options, (_devicePixelRatio, scale, viewport) => (
             resolveSonnetRenderResolution(viewport.width, viewport.height, options.tuning, scale)
@@ -625,8 +625,11 @@ export class SonnetPixiRuntime extends PixiSceneRuntime<SonnetRuntimeOptions, So
     }
 
     /**
-     * 换分辨率倍数（#929）：就地改渲染器的 resolution，不重建 WebGL 上下文；场景按新 surface 重建一遍
+     * 换分辨率倍数：就地改渲染器的 resolution，不重建 WebGL 上下文；场景按新 surface 重建一遍
      * （文字纹理跟着新密度）。首次 resize 之前只记下来，install 的那次 resize 会用上。
+     *
+     * 骨架按 renderResolution 判断尺寸和倍数变没变，所以它要和渲染器同步：只改渲染器的话，
+     * 之后同尺寸的 resizeToHost 会把这次当成倍数又变了一回，白清一遍场景。
      */
     override setRenderScale(renderScale: LyricRenderScale) {
         if (this.destroyed || this.options.renderScale === renderScale) return;
@@ -634,6 +637,7 @@ export class SonnetPixiRuntime extends PixiSceneRuntime<SonnetRuntimeOptions, So
         if (this.width <= 0 || this.height <= 0) return;
         const resolution = resolveSonnetRenderResolution(this.width, this.height, this.options.tuning, renderScale);
         if (resolution === this.app.renderer.resolution) return;
+        this.renderResolution = resolution;
         this.app.renderer.resize(this.width, this.height, resolution);
         this.rebuildScenes();
     }

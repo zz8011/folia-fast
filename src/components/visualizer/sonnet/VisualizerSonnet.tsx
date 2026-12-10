@@ -72,9 +72,9 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
         runtime.setModulation(modulation);
     }, [smartBeatEnabled, modulation]);
 
-    // 分辨率与抗锯齿（#929）：全局挡位叠上本样式的覆盖。倍数乘在 textureResolution 上；抗锯齿「自动」是原来的
+    // 分辨率与抗锯齿：全局挡位叠上本样式的覆盖。倍数乘在 textureResolution 上；抗锯齿「自动」等于
     // !postProcessEnabled（开了后处理画面画进滤镜自己的多重采样目标，画布 MSAA 只剩画框边缘受益）。
-    // 预览（样式架小图、样式窗口、主题乐园）保持原来的密度和抗锯齿，不跟这两个设置。
+    // 预览（样式架小图、样式窗口、主题乐园）保持自己的密度和抗锯齿，不跟这两个设置。
     return usePixiSceneShell<SonnetPixiRuntime, SonnetProgram, SonnetTuning, SonnetSongContext>({
         props,
         defaultSeed: 'sonnet',
@@ -114,8 +114,8 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
                 antialiasMode,
                 smartBeatEnabled: smartBeatEnabledRef.current,
                 currentTime,
-                audioPower: props.audioPower,
-                audioBands: props.audioBands,
+                audioPower: live.audioPower,
+                audioBands: live.audioBands,
                 lyricsFontScale,
                 staticMode,
                 transparentBackground,

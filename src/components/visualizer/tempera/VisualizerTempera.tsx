@@ -127,8 +127,8 @@ const VisualizerTempera: React.FC<VisualizerSharedProps> = (props) => {
         [coverColors],
     );
 
-    // 分辨率与抗锯齿（#929）：倍数乘在 textureResolution 上，运行时就地改渲染器的 resolution；
-    // 抗锯齿「自动」是原来的 !postProcessEnabled（开了后处理画面画进滤镜自己的多重采样目标，画布 MSAA 只剩画框边缘受益），
+    // 分辨率与抗锯齿：倍数乘在 textureResolution 上，运行时就地改渲染器的 resolution；
+    // 抗锯齿「自动」等于 !postProcessEnabled（开了后处理画面画进滤镜自己的多重采样目标，画布 MSAA 只剩画框边缘受益），
     // 建上下文时才定，所以变了由外壳重建运行时。预览（样式架小图、样式窗口、主题乐园）不跟这两个设置。
     return usePixiSceneShell<TemperaPixiRuntime, TemperaProgram, TemperaTuning, TemperaSongContext>({
         props,

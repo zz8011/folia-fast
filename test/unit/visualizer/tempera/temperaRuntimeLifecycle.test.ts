@@ -165,12 +165,23 @@ const fake = vi.hoisted(() => {
         applyFrame() { }
     }
 
+    /** 建出来的画框层，按先后记：用例要看运行时往哪一个上画。 */
+    const overlays: Overlay[] = [];
+    /** 转场帧替身每帧交出的那一份；用例改字段来模拟转场走到一半。 */
+    const transitionFrame = { alpha: 1, x: 0, y: 0, scale: 1, rotation: 0, blur: 0, wipe: 0, wipeAngle: 0 };
     class Overlay {
         readonly container = new Node('overlay');
+        /** 每次画擦除块的参数（行程、角度、宽、高、颜色），按先后记；不进 trace，免得搅了按顺序断言的用例。 */
+        readonly wipes: [travel: number, angle: number, width: number, height: number, color: string][] = [];
+        constructor() {
+            overlays.push(this);
+        }
         draw() {
             note('overlay.draw');
         }
-        drawWipe() { }
+        drawWipe(travel: number, angle: number, width: number, height: number, color: string) {
+            this.wipes.push([travel, angle, width, height, color]);
+        }
         release() {
             note('overlay.release');
         }
@@ -212,6 +223,8 @@ const fake = vi.hoisted(() => {
         ImageTextures,
         CreditsLayer,
         Overlay,
+        overlays,
+        transitionFrame,
         InkFlash,
         ResizeObserver,
         observers,
@@ -243,7 +256,7 @@ vi.mock('@/components/visualizer/tempera/temperaShotFrame', () => ({
 vi.mock('@/components/visualizer/tempera/temperaSceneFrame', async (importOriginal) => ({
     ...await importOriginal<Record<string, unknown>>(),
     findTemperaActiveShotIndex: () => 0,
-    resolveTemperaSceneTransitionFrame: () => ({ alpha: 1, x: 0, y: 0, scale: 1, rotation: 0, blur: 0, wipe: 0, wipeAngle: 0 }),
+    resolveTemperaSceneTransitionFrame: () => fake.transitionFrame,
 }));
 vi.mock('@/services/beatFx/beatFxLive', () => ({
     getBeatEffectStrength: () => 0,
@@ -316,6 +329,8 @@ beforeEach(() => {
     fake.apps.length = 0;
     fake.observers.length = 0;
     fake.scenes.length = 0;
+    fake.overlays.length = 0;
+    fake.transitionFrame.wipe = 0;
     vi.clearAllMocks();
     fake.setInitGate(Promise.resolve());
     fake.setImageLoad(async () => {
@@ -587,6 +602,29 @@ describe('凝彩运行时换歌', () => {
         expect(fake.trace).toContain(`destroy:${live.container.name}`);
         expect(fake.trace.filter((entry) => entry.startsWith('credits.build:'))).toHaveLength(1);
         expect(fake.trace).not.toContain('overlay.draw');
+    });
+
+    it('擦除块盖到一半时切到空程序（关了文字）：没有转场替这一块收场，下一帧把它收掉', async () => {
+        const { runtime, app, options } = await mount();
+        const frame = frameOf(app);
+        const overlay = required(fake.overlays.at(-1));
+        // 只看转场之后：第一帧没有转场，记下的那一次不算。
+        overlay.wipes.length = 0;
+        // 擦除块正盖严的那一帧：行程 1，颜色是当前段落的第三色。
+        fake.transitionFrame.wipe = 1;
+        frame();
+        expect(overlay.wipes).toEqual([[1, 0, 800, 450, '#000000']]);
+
+        // 同一个 seed、同一个主题，直接替换，不走交接；新程序一段都没有。
+        await runtime.swapSong({ ...songA, program: { ...songA.program, paragraphs: [] } });
+
+        expect(options.song.program.paragraphs).toHaveLength(0);
+        frame();
+        // 行程归零的这一次调用在画框层上只做一件事：把那块擦除藏起来。
+        expect(overlay.wipes).toEqual([
+            [1, 0, 800, 450, '#000000'],
+            [0, 0, 800, 450, '#000000'],
+        ]);
     });
 });
 

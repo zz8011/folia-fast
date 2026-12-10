@@ -2,7 +2,7 @@
 import { motionValue } from 'framer-motion';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SONNET_TUNING } from '@/types';
-import type { Line, SonnetTuning, Theme } from '@/types';
+import type { Line, LyricRenderScale, SonnetTuning, Theme } from '@/types';
 import { snapResolutionToTexturePool } from '@/components/visualizer/pixi/pixiTextureBudget';
 import { resolveLyricPixelRatio } from '@/utils/lyricRenderQuality';
 import {
@@ -559,6 +559,25 @@ describe('商籁运行时跟随尺寸与设置', () => {
         expect(adopted.container.destroyed).toBe(false);
         expect(required(fake.scenes[3]).container.visible).toBe(false);
         expect(fake.buildScene).toHaveBeenCalledTimes(4);
+    });
+
+    it('换了分辨率倍数之后宿主没变又来了尺寸观察：骨架认得现在的倍率，不再重设渲染器、不再清场景重画', async () => {
+        const { runtime, app, options } = await mount();
+        const atScale = (scale: LyricRenderScale) => snapResolutionToTexturePool(800, 450, resolveLyricPixelRatio(options.tuning.textureResolution, scale));
+        // 前提：这一档在这个视口下，2 倍确实落在和 1 倍不同的纹理池档位上。
+        expect(atScale(2)).not.toBe(atScale(1));
+        const resizes = () => app.renderer.resize.mock.calls.length;
+        const before = resizes();
+
+        runtime.setRenderScale(2);
+        expect(app.renderer.resize.mock.calls.slice(before)).toEqual([[800, 450, atScale(2)]]);
+        fake.trace.length = 0;
+
+        required(fake.observers.at(0)).callback();
+
+        expect(resizes()).toBe(before + 1);
+        // 渲染器没被重设，片尾卡、画框和场景也就没有被当成换了密度再清一遍、重画一遍。
+        expect(milestones()).toEqual([]);
     });
 
     it('静态模式编在场景里，就地改不了：setStaticMode 不动选项', async () => {

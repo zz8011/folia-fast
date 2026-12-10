@@ -31,7 +31,10 @@ export interface PixiSceneRuntimeSurface<TTuning> {
     setRenderScale(scale: LyricRenderScale): void;
     /** 把文字编进程序的样式（商籁、凝彩）不实现：歌词一变程序就重新编译，经换歌交接过去。 */
     setShowText?(showText: boolean): void;
-    /** 静态模式编在场景里的样式（商籁、凝彩）不实现：变了由外壳重建运行时，见 PixiSceneShellOptions.rebuildKey。 */
+    /**
+     * 静态模式编在场景里的样式（商籁、凝彩）覆写成空操作：变了由外壳重建运行时，见 PixiSceneShellOptions.rebuildKey。
+     * 所以运行时建出来之后这里照样调一次，对那两个样式什么都不发生。
+     */
     setStaticMode?(staticMode: boolean): void;
     setSongMetadata(metadata: PixiSceneMetadata): void;
     setPaused(paused: boolean): void;
