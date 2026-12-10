@@ -23,8 +23,8 @@ interface MainLocaleModule {
 }
 
 // 第一方运行时代码禁止导入 axios / @xmldom/xmldom 的每一种写法：from、require()、import()、副作用导入 import 'axios'，连同子路径。
-// 包名后面只认引号或斜杠：'axiosHooks'、'./axios' 这类本地名和别的包不算。
-const forbiddenHttpImport = /\b(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s*)['"`](?:axios|@xmldom\/xmldom)(?:['"`]|\/)/;
+// 包名后面只认引号或斜杠：'axiosHooks'、'./axios' 这类本地名和别的包不算。from 和引号之间不留空白的压缩写法也算。
+const forbiddenHttpImport = /\b(?:from\s*|require\s*\(\s*|import\s*\(\s*|import\s*)['"`](?:axios|@xmldom\/xmldom)(?:['"`]|\/)/;
 
 describe('miniXmlDom', () => {
     it('resolves element and attribute namespaces along the parent chain', () => {
@@ -155,6 +155,7 @@ describe('miniXmlDom', () => {
             "const mod = await import('@xmldom/xmldom');",
             "export * from '@xmldom/xmldom/dom-parser';",
             "import { DOMParser } from '@xmldom/xmldom';",
+            "import axios from'axios';",
         ];
         const allowed = [
             "import axiosHooks from './axiosHooks';",
@@ -162,6 +163,7 @@ describe('miniXmlDom', () => {
             "const local = require('./axios.cjs');",
             "import { parse } from '@xmldom/xmldom-x';",
             "const name = 'axios';",
+            "const from = 'axios';",
             '// 只是文字里提到 axios',
         ];
         for (const source of caught) expect(source, source).toMatch(forbiddenHttpImport);

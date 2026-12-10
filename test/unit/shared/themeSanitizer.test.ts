@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import * as esm from '../../../shared/themeSanitizer.mjs';
 
 // test/unit/shared/themeSanitizer.test.ts
-// 主题清洗只有 shared/themeSanitizer.mjs 一份：无服务函数和 Worker 按 ESM import，Electron 主进程按 CommonJS require（require(esm））。
+// 主题清洗只有 shared/themeSanitizer.mjs 一份：无服务函数和 Worker 按 ESM import，Electron 主进程按 CommonJS require（require(esm)）。
 // require(esm) 只交出它静态认得出的具名导出，所以第一条断言守住「换了导出写法，桌面端拿到的却是一堆 undefined」。
 
 type Sanitized = Record<string, unknown>;
