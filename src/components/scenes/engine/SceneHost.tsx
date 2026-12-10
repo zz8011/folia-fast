@@ -178,7 +178,7 @@ const SceneStage: React.FC<{ definition: SceneDefinition; rendererProps: Rendere
             },
             quality: {
                 preset,
-                get: key => manifest.quality.presets[preset()]?.[key],
+                get: key => manifest.quality.presets[preset()][key],
                 onChange: (fn) => {
                     const changed = bus.guard(fn);
                     return bus.track(useSceneSettingsStore.subscribe((state, previous) => {

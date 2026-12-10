@@ -579,7 +579,7 @@ export const createCatalog = (fetchText: CatalogFetch) => {
             if (!parsed) return null;
             const encoded = encodeURIComponent(parsed.nativeId);
             if (parsed.platform === 'wy') {
-                const raw = asArray((await netease(`/api/song/detail?ids=[${encoded}]`)).songs)[0];
+                const raw = asArray((await netease(`/api/song/detail?ids=[${encoded}]`)).songs).at(0);
                 const song = raw ? neteaseSong(raw) : null;
                 return usable(song) ? song : null;
             }
@@ -592,7 +592,7 @@ export const createCatalog = (fetchText: CatalogFetch) => {
             }
             if (parsed.platform === 'tx') {
                 const payload = await fetchJson(`${QQ_CGI}/v8/fcg-bin/fcg_play_single_song.fcg?songmid=${encoded}&platform=yqq&format=json`, { referer: QQ_REFERER });
-                const raw = asArray(payload.data)[0];
+                const raw = asArray(payload.data).at(0);
                 const song = raw ? qqSong(raw) : null;
                 return usable(song) ? song : null;
             }

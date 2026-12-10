@@ -84,7 +84,7 @@ const nextFmSongs = async (session: Fm): Promise<FoliumSourceSong[]> => {
         const radio = session.radio;
         if (radio && radio.songs.length > 0) {
             const song = radio.songs.shift()!;
-            const id = String(song.id);
+            const id = song.id;
             // (Not the song asked with, and none that was handed out or trashed before.)
             if (id === radio.seed.id || session.gone.has(id)) continue;
             session.gone.set(id, radio.seed.id);
@@ -121,7 +121,7 @@ export const ytmRecommendations: FoliumSourceRecommendations = {
     // of the app, and so is what was left of the radio it came from.
     async dislikeSong(id) {
         const session = fm;
-        const song = String(id);
+        const song = id;
         const seed = session.gone.get(song) ?? '';
         session.gone.set(song, seed);
         const left = session.radio?.seed.id === seed ? session.radio.songs.length : null;

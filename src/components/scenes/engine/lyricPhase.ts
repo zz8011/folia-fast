@@ -29,7 +29,7 @@ export const computeLyricPhase = (lines: readonly Line[], time: number, interlud
         else high = middle - 1;
     }
     const line = lines[low];
-    const next = lines[low + 1];
+    const next = lines.at(low + 1);
     const nextLineIn = next ? next.startTime - time : Infinity;
     if (time < line.endTime) return { phase: 'singing', lineIndex: low, nextLineIn };
     if (!next) return { phase: 'outro', lineIndex: low, nextLineIn };

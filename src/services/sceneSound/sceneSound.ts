@@ -68,7 +68,7 @@ export const resolveListener = (listener: Listener | null, seats: readonly Viewp
         const look = listener.lookAt;
         return { position: vec(listener.position), forward: look ? normalize(look[0] - x, look[1] - y, look[2] - z) : [0, 0, -1], up };
     }
-    const seat = (listener && seats.find(entry => entry.id === listener.viewpoint)) ?? seats.find(entry => entry.preferred) ?? seats[0];
+    const seat = (listener && seats.find(entry => entry.id === listener.viewpoint)) ?? seats.find(entry => entry.preferred) ?? seats.at(0);
     if (!seat) return null;
     return { position: vec(seat.ear), forward: normalize(seat.lookAt[0] - seat.ear[0], 0, seat.lookAt[2] - seat.ear[2]), up };
 };
