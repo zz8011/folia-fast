@@ -6,6 +6,9 @@ import GridPanelToggleIndicator from '../shared/GridPanelToggleIndicator';
 import { useTranslation } from 'react-i18next';
 import { Theme } from '../../../../types';
 import { useFoliaHexViewport } from '../shared/useFoliaHexViewport';
+import { pickGridBreakpointTier } from '../shared/gridCardLayout';
+import { findGridNeighborIndex, isKeyboardHandledByTarget, resolveGridDragBounds, resolveGridRenderRing } from '../shared/gridViewportGeometry';
+import { useGridContainerSize, useGridWheelTargetSync } from '../shared/useGridViewport';
 import { SidePanelList, CollectionListItem } from '../../../../components/shared/SidePanelList';
 import { GridListSearchButton } from '../../../../components/shared/GridListSearchButton';
 import { useGridCommandFilter } from '../../../../hooks/useGridCommandFilter';
@@ -247,6 +250,15 @@ const MapCard = React.memo<{
     }
 );
 
+// Card box and hex spacing per container-width breakpoint, at the shared cut points: the map's
+// cards are landscape, so its own table carries only the box and the spacing.
+const GRID_MAP_BOXES = [
+    { cardWidth: 180, cardHeight: 250, spacingX: 205, spacingY: 240, maxDistance: 420 },
+    { cardWidth: 220, cardHeight: 290, spacingX: 250, spacingY: 280, maxDistance: 500 },
+    { cardWidth: 250, cardHeight: 330, spacingX: 285, spacingY: 320, maxDistance: 580 },
+    { cardWidth: 280, cardHeight: 370, spacingX: 320, spacingY: 360, maxDistance: 660 },
+];
+
 export const GridMap: React.FC<GridMapProps> = ({
     directoryKey = DEFAULT_DIRECTORY_SESSION_ID,
     declaredHomeActions,
@@ -413,113 +425,24 @@ export const GridMap: React.FC<GridMapProps> = ({
     });
 
     // Track responsive container size to scale grid card dimensions dynamically
-    const [containerSize, setContainerSize] = useState(() => {
-        if (typeof window === 'undefined') {
-            return { width: 0, height: 0 };
-        }
-        return { width: window.innerWidth, height: window.innerHeight };
-    });
-
-    useEffect(() => {
-        const element = containerRef.current;
-        if (!element) return;
-
-        const updateContainerSize = () => {
-            const nextWidth = element.clientWidth;
-            const nextHeight = element.clientHeight;
-
-            setContainerSize((prev) => (
-                prev.width === nextWidth && prev.height === nextHeight
-                    ? prev
-                    : { width: nextWidth, height: nextHeight }
-            ));
-        };
-
-        updateContainerSize();
-
-        if (typeof ResizeObserver === 'undefined') {
-            window.addEventListener('resize', updateContainerSize);
-            return () => window.removeEventListener('resize', updateContainerSize);
-        }
-
-        const observer = new ResizeObserver(() => {
-            updateContainerSize();
-        });
-        observer.observe(element);
-
-        return () => observer.disconnect();
-    }, []);
+    const containerSize = useGridContainerSize(containerRef);
 
     // Layout values for different container size breakpoints
-    const layoutConfig = useMemo(() => {
-        const width = containerSize.width;
-        if (width < 768) {
-            return {
-                cardWidth: 180,
-                cardHeight: 250,
-                spacingX: 205,
-                spacingY: 240,
-                maxDistance: 420,
-            };
-        } else if (width < 1440) {
-            return {
-                cardWidth: 220,
-                cardHeight: 290,
-                spacingX: 250,
-                spacingY: 280,
-                maxDistance: 500,
-            };
-        } else if (width < 2000) {
-            return {
-                cardWidth: 250,
-                cardHeight: 330,
-                spacingX: 285,
-                spacingY: 320,
-                maxDistance: 580,
-            };
-        } else {
-            return {
-                cardWidth: 280,
-                cardHeight: 370,
-                spacingX: 320,
-                spacingY: 360,
-                maxDistance: 660,
-            };
-        }
-    }, [containerSize.width]);
+    const layoutConfig = useMemo(
+        () => pickGridBreakpointTier(containerSize.width, GRID_MAP_BOXES),
+        [containerSize.width],
+    );
 
-    // Dynamically calculate visible clipping radius centered on (0,0) viewport coordinates
-    const clipRadius = useMemo(() => {
-        const { width, height } = containerSize;
-        const { cardWidth, cardHeight } = layoutConfig;
-        const viewportRadius = Math.sqrt((width / 2) ** 2 + (height / 2) ** 2);
-        const cardRadius = Math.sqrt(cardWidth ** 2 + cardHeight ** 2) / 2;
-        return viewportRadius + cardRadius + 200;
-    }, [containerSize, layoutConfig]);
-
-    const renderRadius = useMemo(() => (
-        clipRadius + Math.max(layoutConfig.spacingX, layoutConfig.spacingY) * 1.5
-    ), [clipRadius, layoutConfig.spacingX, layoutConfig.spacingY]);
-
-    const renderRing = useMemo(() => (
-        Math.ceil(renderRadius / Math.min(layoutConfig.spacingX, layoutConfig.spacingY)) + 1
-    ), [layoutConfig.spacingX, layoutConfig.spacingY, renderRadius]);
+    const { clipRadius, renderRadius, renderRing } = useMemo(
+        () => resolveGridRenderRing(containerSize, layoutConfig, 1.5),
+        [containerSize, layoutConfig],
+    );
 
     const dragX = useMotionValue(0);
     const dragY = useMotionValue(0);
 
     // Synchronize programmatic drag shifts with the scroll position tracker
-    useEffect(() => {
-        const syncWheelTarget = () => {
-            wheelTargetRef.current = { x: dragX.get(), y: dragY.get() };
-        };
-        const unsubX = dragX.on('change', syncWheelTarget);
-        const unsubY = dragY.on('change', syncWheelTarget);
-        return () => {
-            unsubX();
-            unsubY();
-        };
-    }, [dragX, dragY]);
+    useGridWheelTargetSync(dragX, dragY, wheelTargetRef);
 
 
 
@@ -541,31 +464,10 @@ export const GridMap: React.FC<GridMapProps> = ({
         fallbackIndexRef: focusedIndexRef,
     });
 
-    const dragBounds = useMemo(() => {
-        if (baseCoords.length === 0) return { left: 0, right: 0, top: 0, bottom: 0 };
-
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-
-        baseCoords.forEach((c) => {
-            if (c.baseX < minX) minX = c.baseX;
-            if (c.baseX > maxX) maxX = c.baseX;
-            if (c.baseY < minY) minY = c.baseY;
-            if (c.baseY > maxY) maxY = c.baseY;
-        });
-
-        const bufferX = Math.max(0, containerSize.width / 2 - 2 * layoutConfig.spacingX);
-        const bufferY = Math.max(0, containerSize.height / 2 - 2 * layoutConfig.spacingY);
-
-        return {
-            left: -maxX - bufferX,
-            right: -minX + bufferX,
-            top: -maxY - bufferY,
-            bottom: -minY + bufferY,
-        };
-    }, [baseCoords, layoutConfig, containerSize]);
+    const dragBounds = useMemo(
+        () => resolveGridDragBounds(baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY),
+        [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY],
+    );
 
     // Handles mouse wheel events and animates viewport translation offsets
     const handleViewportWheel = useCallback((event: WheelEvent) => {
@@ -834,11 +736,7 @@ export const GridMap: React.FC<GridMapProps> = ({
         if (!isInteractive) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
-            const target = e.target;
-            if (
-                target instanceof HTMLElement
-                && (target.isContentEditable || Boolean(target.closest('button, input, select, textarea, a[href]')))
-            ) return;
+            if (isKeyboardHandledByTarget(e.target)) return;
 
             if (e.key === 'Enter') {
                 if (
@@ -860,33 +758,9 @@ export const GridMap: React.FC<GridMapProps> = ({
                 e.preventDefault();
                 if (displayItems.length === 0) return;
 
-                const curr = baseCoords[focusedIndex];
-                let bestNextIdx = focusedIndex;
-                let minDist = Infinity;
-
-                baseCoords.forEach((coord, idx) => {
-                    if (idx === focusedIndex) return;
-
-                    const dx = coord.baseX - curr.baseX;
-                    const dy = coord.baseY - curr.baseY;
-
-                    let isMatch = false;
-                    if (e.key === 'ArrowLeft' && dx < -50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowRight' && dx > 50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowUp' && dy < -50 && Math.abs(dx) < 200) isMatch = true;
-                    if (e.key === 'ArrowDown' && dy > 50 && Math.abs(dx) < 200) isMatch = true;
-
-                    if (isMatch) {
-                        const dist = dx * dx + dy * dy;
-                        if (dist < minDist) {
-                            minDist = dist;
-                            bestNextIdx = idx;
-                        }
-                    }
-                });
-
-                if (bestNextIdx !== focusedIndex) {
-                    centerOnIndex(bestNextIdx, true);
+                const nextIndex = findGridNeighborIndex(baseCoords, focusedIndex, e.key);
+                if (nextIndex !== focusedIndex) {
+                    centerOnIndex(nextIndex, true);
                 }
             }
         };

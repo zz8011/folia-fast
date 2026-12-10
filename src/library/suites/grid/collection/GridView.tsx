@@ -22,7 +22,9 @@ import { resolveLocateStep } from '../../../../components/app/playing-song-locat
 import { useFoliaHexViewport } from '../shared/useFoliaHexViewport';
 import { PolaroidCard, fullBleedScrim, type GridItem } from '../shared/PolaroidCard';
 import type { GridPlaybackMark } from '../shared/useGridStayPlayback';
-import { squareGridCardBox } from '../shared/gridCardLayout';
+import { GRID_CARD_BOXES, pickGridBreakpointTier, squareGridCardBox } from '../shared/gridCardLayout';
+import { findGridNeighborIndex, isKeyboardHandledByTarget, resolveGridDragBounds, resolveGridRenderRing } from '../shared/gridViewportGeometry';
+import { useGridContainerSize, useGridWheelTargetSync } from '../shared/useGridViewport';
 import {
     gridViewStateStorageKey,
     readStoredGridViewState,
@@ -166,57 +168,6 @@ const EMPTY_TRACKS: SongResult[] = [];
 // What a page that is given no `items` has for them: the one list, render after render. A list
 // made anew in every render made the grid's items anew, and with them every card on the page.
 const NO_ITEMS: GridItem[] = [];
-// Card box and hex spacing per container-width breakpoint. Module scope so the memo above
-// reads as "pick a breakpoint, then apply the square-card option" rather than hiding the
-// table inside it.
-const resolveGridViewCardBox = (width: number) => {
-    if (width < 768) {
-        // Mobile/Narrow
-        return {
-            cardWidth: 180,
-            cardHeight: 280,
-            spacingX: 205,
-            spacingY: 270,
-            maxDistance: 420,
-            lodStart: 280,
-            lodEnd: 320,
-        };
-    } else if (width < 1440) {
-        // Desktop
-        return {
-            cardWidth: 220,
-            cardHeight: 330,
-            spacingX: 250,
-            spacingY: 320,
-            maxDistance: 500,
-            lodStart: 340,
-            lodEnd: 385,
-        };
-    } else if (width < 2000) {
-        // Large Desktop
-        return {
-            cardWidth: 250,
-            cardHeight: 375,
-            spacingX: 285,
-            spacingY: 365,
-            maxDistance: 580,
-            lodStart: 400,
-            lodEnd: 450,
-        };
-    } else {
-        // Ultra Desktop
-        return {
-            cardWidth: 280,
-            cardHeight: 420,
-            spacingX: 320,
-            spacingY: 410,
-            maxDistance: 660,
-            lodStart: 450,
-            lodEnd: 510,
-        };
-    }
-};
-
 const GRID_VIEW_RENDER_BUFFER_FACTOR = 0.75;
 const GRID_VIEW_CARD_VISIBILITY_BUFFER = 96;
 const TRACK_REMOVAL_ANIMATION_MS = 460;
@@ -318,66 +269,19 @@ export const GridView: React.FC<GridViewProps> = ({
     const hasRestoredNavigationRef = useRef(false);
 
     // Track responsive container size to scale grid card dimensions dynamically
-    const [containerSize, setContainerSize] = useState(() => {
-        if (typeof window === 'undefined') {
-            return { width: 0, height: 0 };
-        }
-        return { width: window.innerWidth, height: window.innerHeight };
-    });
-
-    useEffect(() => {
-        const element = containerRef.current;
-        if (!element) return;
-
-        const updateContainerSize = () => {
-            const nextWidth = element.clientWidth;
-            const nextHeight = element.clientHeight;
-
-            setContainerSize((prev) => (
-                prev.width === nextWidth && prev.height === nextHeight
-                    ? prev
-                    : { width: nextWidth, height: nextHeight }
-            ));
-        };
-
-        updateContainerSize();
-
-        if (typeof ResizeObserver === 'undefined') {
-            window.addEventListener('resize', updateContainerSize);
-            return () => window.removeEventListener('resize', updateContainerSize);
-        }
-
-        const observer = new ResizeObserver(() => {
-            updateContainerSize();
-        });
-        observer.observe(element);
-
-        return () => observer.disconnect();
-    }, []);
+    const containerSize = useGridContainerSize(containerRef);
 
     // Layout values for different container size breakpoints
     const layoutConfig = useMemo(() => {
-        const width = containerSize.width;
-        const box = resolveGridViewCardBox(width);
+        const box = pickGridBreakpointTier(containerSize.width, GRID_CARD_BOXES);
         return squareCards ? squareGridCardBox(box) : box;
     }, [containerSize.width, squareCards]);
 
     // Dynamically calculate visible clipping radius centered on (0,0) viewport coordinates
-    const clipRadius = useMemo(() => {
-        const { width, height } = containerSize;
-        const { cardWidth, cardHeight } = layoutConfig;
-        const viewportRadius = Math.sqrt((width / 2) ** 2 + (height / 2) ** 2);
-        const cardRadius = Math.sqrt(cardWidth ** 2 + cardHeight ** 2) / 2;
-        return viewportRadius + cardRadius + 200; // 200px buffer to prevent visual pop-in during fast drags
-    }, [containerSize, layoutConfig]);
-
-    const renderRadius = useMemo(() => (
-        clipRadius + Math.max(layoutConfig.spacingX, layoutConfig.spacingY) * GRID_VIEW_RENDER_BUFFER_FACTOR
-    ), [clipRadius, layoutConfig.spacingX, layoutConfig.spacingY]);
-
-    const renderRing = useMemo(() => (
-        Math.ceil(renderRadius / Math.min(layoutConfig.spacingX, layoutConfig.spacingY)) + 1
-    ), [layoutConfig.spacingX, layoutConfig.spacingY, renderRadius]);
+    const { clipRadius, renderRadius, renderRing } = useMemo(
+        () => resolveGridRenderRing(containerSize, layoutConfig, GRID_VIEW_RENDER_BUFFER_FACTOR),
+        [containerSize, layoutConfig],
+    );
 
     const cardFrameOptions = useMemo(() => ({
         clipRadius,
@@ -802,17 +706,7 @@ export const GridView: React.FC<GridViewProps> = ({
         sessionKey,
     ]);
 
-    useEffect(() => {
-        const syncWheelTarget = () => {
-            wheelTargetRef.current = { x: dragX.get(), y: dragY.get() };
-        };
-        const unsubX = dragX.on('change', syncWheelTarget);
-        const unsubY = dragY.on('change', syncWheelTarget);
-        return () => {
-            unsubX();
-            unsubY();
-        };
-    }, [dragX, dragY]);
+    useGridWheelTargetSync(dragX, dragY, wheelTargetRef);
 
     const {
         coords: baseCoords,
@@ -835,31 +729,10 @@ export const GridView: React.FC<GridViewProps> = ({
     );
     useLocalCoverPreloader(gridItems.length, getItemCoverUrl, renderedIndexes);
 
-    const dragBounds = useMemo(() => {
-        if (baseCoords.length === 0) return { left: 0, right: 0, top: 0, bottom: 0 };
-
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-
-        baseCoords.forEach((c) => {
-            if (c.baseX < minX) minX = c.baseX;
-            if (c.baseX > maxX) maxX = c.baseX;
-            if (c.baseY < minY) minY = c.baseY;
-            if (c.baseY > maxY) maxY = c.baseY;
-        });
-
-        const bufferX = Math.max(0, containerSize.width / 2 - 2 * layoutConfig.spacingX);
-        const bufferY = Math.max(0, containerSize.height / 2 - 2 * layoutConfig.spacingY);
-
-        return {
-            left: -maxX - bufferX,
-            right: -minX + bufferX,
-            top: -maxY - bufferY,
-            bottom: -minY + bufferY,
-        };
-    }, [baseCoords, layoutConfig, containerSize]);
+    const dragBounds = useMemo(
+        () => resolveGridDragBounds(baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY),
+        [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY],
+    );
 
     const commitFocusedIndex = useCallback((index = focusedIndexRef.current) => {
         if (pendingFocusCommitTimeoutRef.current) {
@@ -1382,11 +1255,7 @@ export const GridView: React.FC<GridViewProps> = ({
         if (!isActive) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
-            const target = e.target;
-            if (
-                target instanceof HTMLElement
-                && (target.isContentEditable || Boolean(target.closest('button, input, select, textarea, a[href]')))
-            ) return;
+            if (isKeyboardHandledByTarget(e.target)) return;
 
             if (e.key === 'Enter') {
                 if (
@@ -1418,33 +1287,9 @@ export const GridView: React.FC<GridViewProps> = ({
                 e.preventDefault();
                 if (gridItems.length === 0) return;
 
-                const curr = baseCoords[focusedIndex];
-                let bestNextIdx = focusedIndex;
-                let minDist = Infinity;
-
-                baseCoords.forEach((coord, idx) => {
-                    if (idx === focusedIndex) return;
-
-                    const dx = coord.baseX - curr.baseX;
-                    const dy = coord.baseY - curr.baseY;
-
-                    let isMatch = false;
-                    if (e.key === 'ArrowLeft' && dx < -50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowRight' && dx > 50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowUp' && dy < -50 && Math.abs(dx) < 200) isMatch = true;
-                    if (e.key === 'ArrowDown' && dy > 50 && Math.abs(dx) < 200) isMatch = true;
-
-                    if (isMatch) {
-                        const dist = dx * dx + dy * dy;
-                        if (dist < minDist) {
-                            minDist = dist;
-                            bestNextIdx = idx;
-                        }
-                    }
-                });
-
-                if (bestNextIdx !== focusedIndex) {
-                    centerOnIndex(bestNextIdx, true);
+                const nextIndex = findGridNeighborIndex(baseCoords, focusedIndex, e.key);
+                if (nextIndex !== focusedIndex) {
+                    centerOnIndex(nextIndex, true);
                 }
             }
         };

@@ -28,7 +28,9 @@ import { artistAlbumEntryKey, artistSongEntryKey } from '../../../core/artist/ar
 import { PolaroidCard } from '../shared/PolaroidCard';
 import { useGridStayPlayback } from '../shared/useGridStayPlayback';
 import { HEX_CARD_CENTER_SCALE } from '../shared/hexCardTransform';
-import { squareGridCardBox } from '../shared/gridCardLayout';
+import { GRID_CARD_BOXES, pickGridBreakpointTier, squareGridCardBox } from '../shared/gridCardLayout';
+import { findGridNeighborIndex, isKeyboardHandledByTarget, resolveGridDragBounds, resolveGridRenderRing } from '../shared/gridViewportGeometry';
+import { useGridWheelTargetSync } from '../shared/useGridViewport';
 import {
     ARTIST_INTRO_ATTR,
     ARTIST_INTRO_VALUE_AVATAR,
@@ -263,68 +265,19 @@ export const buildArtistGridCoords = (
 
 const getLowResCoverUrl = (url: string): string => getSizedCoverUrl(url, 150);
 
-// Card box, hex spacing and the sizes of the artist wall's own avatar and bio cards, per
-// container-width breakpoint. Lifted out of the component so the memo shows only the choice
-// between the plain box and the squared one.
-const resolveArtistGridCardBox = (width: number) => {
-    if (width < 768) {
-        // Mobile/Narrow
-        return {
-            cardWidth: 180,
-            cardHeight: 280,
-            spacingX: 205,
-            spacingY: 270,
-            maxDistance: 420,
-            lodStart: 280,
-            lodEnd: 320,
-            avatarSize: 200,
-            bioWidth: 360,
-            bioHeight: 200,
-        };
-    } else if (width < 1440) {
-        // Desktop
-        return {
-            cardWidth: 220,
-            cardHeight: 330,
-            spacingX: 250,
-            spacingY: 320,
-            maxDistance: 500,
-            lodStart: 340,
-            lodEnd: 385,
-            avatarSize: 280,
-            bioWidth: 480,
-            bioHeight: 260,
-        };
-    } else if (width < 2000) {
-        // Large Desktop
-        return {
-            cardWidth: 250,
-            cardHeight: 375,
-            spacingX: 285,
-            spacingY: 365,
-            maxDistance: 580,
-            lodStart: 400,
-            lodEnd: 450,
-            avatarSize: 320,
-            bioWidth: 540,
-            bioHeight: 280,
-        };
-    } else {
-        // Ultra Desktop
-        return {
-            cardWidth: 280,
-            cardHeight: 420,
-            spacingX: 320,
-            spacingY: 410,
-            maxDistance: 660,
-            lodStart: 450,
-            lodEnd: 510,
-            avatarSize: 360,
-            bioWidth: 600,
-            bioHeight: 300,
-        };
-    }
-};
+// The sizes of the artist wall's own round picture and bio card, per container-width breakpoint.
+// The card box and hex spacing at the same cut points come from the shared table. Lifted out of
+// the component so the memo shows only the choice between the plain box and the squared one.
+const ARTIST_WALL_SIZES = [
+    { avatarSize: 200, bioWidth: 360, bioHeight: 200 },
+    { avatarSize: 280, bioWidth: 480, bioHeight: 260 },
+    { avatarSize: 320, bioWidth: 540, bioHeight: 280 },
+    { avatarSize: 360, bioWidth: 600, bioHeight: 300 },
+];
+const resolveArtistGridCardBox = (width: number) => ({
+    ...pickGridBreakpointTier(width, GRID_CARD_BOXES),
+    ...pickGridBreakpointTier(width, ARTIST_WALL_SIZES),
+});
 
 const ArtistGridView: React.FC<ArtistGridViewProps> = ({
     collection,
@@ -440,21 +393,10 @@ const ArtistGridView: React.FC<ArtistGridViewProps> = ({
     const dragY = useMotionValue(cameraAtOpen.y);
 
     // Dynamically calculate visible clipping radius centered on (0,0) viewport coordinates
-    const clipRadius = useMemo(() => {
-        const { width, height } = containerSize;
-        const { cardWidth, cardHeight } = layoutConfig;
-        const viewportRadius = Math.sqrt((width / 2) ** 2 + (height / 2) ** 2);
-        const cardRadius = Math.sqrt(cardWidth ** 2 + cardHeight ** 2) / 2;
-        return viewportRadius + cardRadius + 200; // 200px buffer to prevent visual pop-in during fast drags
-    }, [containerSize, layoutConfig]);
-
-    const renderRadius = useMemo(() => (
-        clipRadius + Math.max(layoutConfig.spacingX, layoutConfig.spacingY) * 1.5
-    ), [clipRadius, layoutConfig.spacingX, layoutConfig.spacingY]);
-
-    const renderRing = useMemo(() => (
-        Math.ceil(renderRadius / Math.min(layoutConfig.spacingX, layoutConfig.spacingY)) + 1
-    ), [layoutConfig.spacingX, layoutConfig.spacingY, renderRadius]);
+    const { clipRadius, renderRadius, renderRing } = useMemo(
+        () => resolveGridRenderRing(containerSize, layoutConfig, 1.5),
+        [containerSize, layoutConfig],
+    );
 
     const [showFullBio, setShowFullBio] = useState(false);
     const [showSidePanel, setShowSidePanel] = useState(false);
@@ -633,29 +575,10 @@ const ArtistGridView: React.FC<ArtistGridViewProps> = ({
         coords: baseCoords,
     });
 
-    const dragBounds = useMemo(() => {
-        if (baseCoords.length === 0) return { left: 0, right: 0, top: 0, bottom: 0 };
-
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-        baseCoords.forEach((coord) => {
-            minX = Math.min(minX, coord.baseX);
-            maxX = Math.max(maxX, coord.baseX);
-            minY = Math.min(minY, coord.baseY);
-            maxY = Math.max(maxY, coord.baseY);
-        });
-
-        const bufferX = Math.max(0, containerSize.width / 2 - 2 * layoutConfig.spacingX);
-        const bufferY = Math.max(0, containerSize.height / 2 - 2 * layoutConfig.spacingY);
-        return {
-            left: -maxX - bufferX,
-            right: -minX + bufferX,
-            top: -maxY - bufferY,
-            bottom: -minY + bufferY,
-        };
-    }, [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY]);
+    const dragBounds = useMemo(
+        () => resolveGridDragBounds(baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY),
+        [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY],
+    );
 
     // 「看到哪一项」以条目键写进浏览会话（TUI 也认），网格自己的布局另存一份。
     const persistNavigationState = useCallback((index: number) => {
@@ -735,17 +658,7 @@ const ArtistGridView: React.FC<ArtistGridViewProps> = ({
         pendingRestoreStateRef.current = null;
     }, [artistInfo, baseCoords, dragX, dragY, gridItems, updateRenderedIndexesForViewport]);
 
-    useEffect(() => {
-        const syncWheelTarget = () => {
-            wheelTargetRef.current = { x: dragX.get(), y: dragY.get() };
-        };
-        const unsubX = dragX.on('change', syncWheelTarget);
-        const unsubY = dragY.on('change', syncWheelTarget);
-        return () => {
-            unsubX();
-            unsubY();
-        };
-    }, [dragX, dragY]);
+    useGridWheelTargetSync(dragX, dragY, wheelTargetRef);
 
     const handleViewportWheel = useCallback((event: WheelEvent) => {
         if (!hasArtist || event.ctrlKey) return;
@@ -896,11 +809,7 @@ const ArtistGridView: React.FC<ArtistGridViewProps> = ({
         if (!isInteractive) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
-            const target = e.target;
-            if (
-                target instanceof HTMLElement
-                && (target.isContentEditable || Boolean(target.closest('button, input, select, textarea, a[href]')))
-            ) return;
+            if (isKeyboardHandledByTarget(e.target)) return;
 
             if (e.key === 'Enter') {
                 if (e.repeat || isFiltering || showSidePanel || showCutInPanel || showFullBio) return;
@@ -926,33 +835,9 @@ const ArtistGridView: React.FC<ArtistGridViewProps> = ({
                 e.preventDefault();
                 if (!hasArtist) return;
 
-                const curr = baseCoords[focusedIndex];
-                let bestNextIdx = focusedIndex;
-                let minDist = Infinity;
-
-                baseCoords.forEach((coord, idx) => {
-                    if (idx === focusedIndex) return;
-
-                    const dx = coord.baseX - curr.baseX;
-                    const dy = coord.baseY - curr.baseY;
-
-                    let isMatch = false;
-                    if (e.key === 'ArrowLeft' && dx < -50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowRight' && dx > 50 && Math.abs(dy) < 180) isMatch = true;
-                    if (e.key === 'ArrowUp' && dy < -50 && Math.abs(dx) < 200) isMatch = true;
-                    if (e.key === 'ArrowDown' && dy > 50 && Math.abs(dx) < 200) isMatch = true;
-
-                    if (isMatch) {
-                        const dist = dx * dx + dy * dy;
-                        if (dist < minDist) {
-                            minDist = dist;
-                            bestNextIdx = idx;
-                        }
-                    }
-                });
-
-                if (bestNextIdx !== focusedIndex) {
-                    centerOnIndex(bestNextIdx, true);
+                const nextIndex = findGridNeighborIndex(baseCoords, focusedIndex, e.key);
+                if (nextIndex !== focusedIndex) {
+                    centerOnIndex(nextIndex, true);
                 }
             }
         };
