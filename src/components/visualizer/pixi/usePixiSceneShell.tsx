@@ -179,6 +179,12 @@ export const usePixiSceneShell = <
         metadata: { title: songTitle, artist: songArtist, album: songAlbum },
     };
 
+    // push 的闭包里是样式自己的实时输入（商籁的节拍开关、mod 调参），身份一变就是那些输入变了。
+    // create 是异步的：建好那一刻推的必须是最近一次渲染的那一个。开始创建时闭包里的旧值会把已经变了的输入写回去，
+    // 而运行时不在位时那个按身份重推的 effect 什么都不做，之后没有谁再纠正。
+    const pushRef = useRef(push);
+    pushRef.current = push;
+
     // 真正在画的歌：切歌时滞后于 props，免得对着还没到的歌词重建场景（songHandover.ts）。
     const committedSong = useVisualizerSongCommit({
         seed,
@@ -228,7 +234,7 @@ export const usePixiSceneShell = <
             runtime.setShowText?.(current.showText);
             runtime.setStaticMode?.(current.staticMode);
             runtime.setAudioSources?.(current.audioPower, current.audioBands);
-            push?.(runtime);
+            pushRef.current?.(runtime);
             runtime.setPaused(current.paused);
             return runtime;
         },

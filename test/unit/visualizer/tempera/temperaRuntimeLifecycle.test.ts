@@ -14,7 +14,7 @@ import { compileTemperaProgram, findTemperaParagraphIndexAtTime } from '@/compon
 
 // test/unit/visualizer/tempera/temperaRuntimeLifecycle.test.ts
 // 凝彩运行时接在公共骨架（pixi/pixiSceneRuntime.ts）上之后的生命周期：建上下文要后缓冲、图片纹理读完才量尺寸、
-// 尺寸变了就地清场景、两帧换歌连片尾卡一起备、静态模式就地改不了、销毁的顺序与幂等。
+// 建上下文期间和读纹理期间被取消都整体回滚、尺寸变了就地清场景、两帧换歌连片尾卡一起备、静态模式就地改不了、销毁的顺序与幂等。
 // Pixi 应用、图片纹理池、片尾卡层、画框、墨染和场景构建换成按先后记事的替身，只看运行时按什么顺序动它们。
 
 const fake = vi.hoisted(() => {
@@ -59,6 +59,9 @@ const fake = vi.hoisted(() => {
         }
     }
 
+    /** app.init 的闸门：缺省直接放行；用例换成还没完成的 promise，模拟建上下文那一段还没结束。 */
+    let initGate: Promise<void> = Promise.resolve();
+
     /** Pixi 应用的替身：记 init 收到的选项，帧回调和尺寸观察都记下来给用例触发。 */
     class Application {
         readonly canvas = document.createElement('canvas');
@@ -83,6 +86,7 @@ const fake = vi.hoisted(() => {
         };
         initOptions: Record<string, unknown> = {};
         readonly init = vi.fn(async (options: Record<string, unknown>) => {
+            await initGate;
             this.initOptions = options;
         });
         readonly start = vi.fn(() => {
@@ -202,6 +206,9 @@ const fake = vi.hoisted(() => {
         setImageLoad: (load: () => Promise<void>) => {
             imageLoad = load;
         },
+        setInitGate: (gate: Promise<void>) => {
+            initGate = gate;
+        },
         ImageTextures,
         CreditsLayer,
         Overlay,
@@ -310,6 +317,7 @@ beforeEach(() => {
     fake.observers.length = 0;
     fake.scenes.length = 0;
     vi.clearAllMocks();
+    fake.setInitGate(Promise.resolve());
     fake.setImageLoad(async () => {
         fake.note('images.load');
     });
@@ -360,6 +368,39 @@ describe('凝彩运行时的第一帧', () => {
 });
 
 describe('凝彩运行时的图片纹理', () => {
+    it('建上下文期间被取消（还没开始读图片纹理）：纹理池跟着图层一起收掉，应用只销毁这一次，拒绝的仍是 AbortError', async () => {
+        const controller = new AbortController();
+        let finishInit: () => void = () => { };
+        fake.setInitGate(new Promise<void>((resolve) => {
+            finishInit = resolve;
+        }));
+
+        const pending = TemperaPixiRuntime.create({
+            host: sizedHost(800, 450),
+            song: songA,
+            tuning: { ...DEFAULT_TEMPERA_TUNING },
+            currentTime: motionValue(0),
+            lyricsFontScale: 1,
+            staticMode: false,
+            paused: false,
+            renderScale: 1,
+            antialias: false,
+            signal: controller.signal,
+        });
+        await vi.waitFor(() => expect(required(fake.apps.at(-1)).init).toHaveBeenCalledTimes(1));
+        const app = required(fake.apps.at(-1));
+        controller.abort();
+        finishInit();
+
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Tempera runtime creation was cancelled' });
+
+        // 图片一张都没开始读，纹理池却要已经在：收尾才走得完整条链，显卡那边的应用不会漏。
+        expect(app.destroy).toHaveBeenCalledTimes(1);
+        expect(fake.trace).toEqual(['app.stop', 'ticker.remove', 'credits.dispose', 'overlay.release', 'ink.destroy', 'images.destroy', 'app.destroy']);
+        expect(app.renderer.resize).not.toHaveBeenCalled();
+        expect(app.canvas.isConnected).toBe(false);
+    });
+
     it('加载中被取消：还没量尺寸就停手，以 AbortError 拒绝，纹理池、图层和应用都收掉，画布不上页面', async () => {
         const controller = new AbortController();
         let finishLoading: () => void = () => { };

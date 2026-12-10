@@ -605,6 +605,36 @@ describe('商籁的 React 外壳', () => {
         expect(fake.runtime.setModulation).toHaveBeenCalledWith({ intensity: 1.2 });
     });
 
+    it('建运行时的那一段里节拍开关和 mod 调参变了：建好之后只推最新的那一组，不被开始创建时闭包里的旧值回写', async () => {
+        const currentTime = motionValue(0);
+        await mount(createElement(VisualizerSonnet, { ...props({ currentTime, isPreviewMode: true }), sonnetTuning: tuning }));
+        const options = hostOptions<SonnetHostOptions>();
+        const fake = makeRuntime(false, 'sonnet');
+        let finish: (runtime: unknown) => void = () => { };
+        stubs.sonnetCreate.mockImplementationOnce(() => new Promise((resolve) => {
+            finish = resolve;
+        }));
+        const pending = options.create(document.createElement('div'), options.song, new AbortController().signal);
+        await vi.waitFor(() => expect(stubs.sonnetCreate).toHaveBeenCalledTimes(1));
+
+        // 运行时还在建：这一回渲染里节拍开关打开、调参换成另一张表。运行时还没在位，这时什么都不推。
+        const latest = { intensity: 0.6, drift: 2 };
+        stubs.smartBeatMode = 'on';
+        stubs.modulation = latest;
+        await render(createElement(VisualizerSonnet, { ...props({ currentTime, isPreviewMode: true }), sonnetTuning: tuning }));
+        expect(fake.runtime.setSmartBeatEnabled).not.toHaveBeenCalled();
+        expect(fake.runtime.setModulation).not.toHaveBeenCalled();
+
+        finish(fake.runtime);
+        expect(await pending).toBe(fake.runtime);
+
+        // 各推一次，推的是最新的；开始创建时那一组（关、空表）没有跟着建好的运行时回来。
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setSmartBeatEnabled).toHaveBeenCalledWith(true);
+        expect(fake.runtime.setModulation).toHaveBeenCalledTimes(1);
+        expect(fake.runtime.setModulation).toHaveBeenCalledWith(latest);
+    });
+
     it('运行时在位后：节拍开关变了连 mod 调参一起重推，调参变了连节拍开关一起重推；tuning、片尾信息、暂停各推各的', async () => {
         const currentTime = motionValue(0);
         await mount(createElement(VisualizerSonnet, { ...props({ currentTime }), sonnetTuning: tuning }));

@@ -186,6 +186,9 @@ export class TemperaPixiRuntime extends PixiSceneRuntime<TemperaRuntimeOptions, 
         runtime.overlay = new TemperaOverlay(pixi);
         runtime.inkFlash = new TemperaInkFlash(pixi);
         app.stage.addChild(runtime.sceneContainer, runtime.creditsLayer.container, runtime.inkFlash.container, runtime.overlay.container);
+        // 纹理池和图层一起建好（里面还是空的，图片在 loadAssets 里才读）：建上下文期间就被取消的创建，
+        // ready() 的回滚走到 releaseLayers() 时池已经在，收尾不出错，应用不会漏销毁。
+        runtime.imageTextures = new TemperaImageTextures(pixi);
         return runtime.ready();
     }
 
@@ -202,7 +205,6 @@ export class TemperaPixiRuntime extends PixiSceneRuntime<TemperaRuntimeOptions, 
      * playback moves, and reloading a character cut-out on each one would thrash.
      */
     protected override async loadAssets() {
-        this.imageTextures = new TemperaImageTextures(this.pixi);
         await this.imageTextures.load(this.options.imageBlobs, () => this.destroyed);
     }
 
