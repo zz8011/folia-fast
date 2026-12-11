@@ -236,6 +236,32 @@ describe('re-enabling a source mod loads its packages anew', () => {
             fs.rmSync(root, { recursive: true, force: true });
         }
     });
+
+    it('drops a package reached through a symlink from the module cache', () => {
+        // macOS 的 /var 是 /private/var 的符号链接：modDir 走链接路径时 require.cache 的键是 realpath。
+        // purge 要把两侧都规范化，否则重载后旧模块常驻缓存（expected 1 to be 2）。
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'folia-qq-purge-symlink-'));
+        try {
+            const realModDir = path.join(root, 'real');
+            const modDir = path.join(root, 'qq');
+            fs.mkdirSync(realModDir, { recursive: true });
+            fs.symlinkSync(realModDir, modDir, 'dir');
+            const packageDir = path.join(modDir, 'deps', 'node_modules', 'listens-on-load');
+            fs.mkdirSync(packageDir, { recursive: true });
+            fs.writeFileSync(path.join(packageDir, 'index.js'), 'globalThis.__foliaQqLoads = (globalThis.__foliaQqLoads ?? 0) + 1; module.exports = { load: globalThis.__foliaQqLoads };');
+            const load = createRequire(path.join(modDir, 'index.js'));
+            const g = globalThis as { __foliaQqLoads?: number };
+            delete g.__foliaQqLoads;
+
+            expect(load(packageDir).load).toBe(1);
+            expect(load(packageDir).load).toBe(1);
+            purgeModuleCache(modDir);
+            expect(load(packageDir).load).toBe(2);
+            delete g.__foliaQqLoads;
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
 });
 
 describe('QQ main entry: the package\'s exports', () => {

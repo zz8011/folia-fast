@@ -170,9 +170,28 @@ describe('dev/sources/build.mjs builds a source directory into a mod directory',
             '晴天 · bundle:晴天', '晴天 · alpha@1.0.0+leaf', '晴天 · beta@1.0.0+leaf', '晴天 · worker:bundle:晴天:2', '晴天 · vendor:esm-only',
         ]);
         expect(probe.depsFrom).toContain(path.join(asarName, 'node_modules', 'fixture-asar-dep', 'index.cjs'));
-        // @folia/source-deps: a path inside the archive, found by the require bound to it.
-        expect(probe.resolved).toBe(path.join(copy, asarName, 'node_modules', 'fixture-asar-dep', 'module', 'alpha.cjs'));
+        // @folia/source-deps: a path inside the archive, found by the require bound to it. `copy` may be
+        // reached through a symlink (macOS /var -> /private/var), while the runtime answers in realpath form.
+        expect(probe.resolved).toBe(path.join(fs.realpathSync(copy), asarName, 'node_modules', 'fixture-asar-dep', 'module', 'alpha.cjs'));
     });
+
+    it('builds a source reached through a symlink, with the dependency policy still applied', async () => {
+        // macOS 的 /var 是 /private/var 的符号链接，Linux 临时目录也常是：sourceDir 走链接路径，而 rolldown
+        // 交给插件的 importer 是 realpath。isInside 两侧都规范化才不绕过依赖策略（绕过会把 file: 依赖当成解析不到）。
+        const real = path.join(work, 'symlink-target');
+        fs.cpSync(FIXTURE, real, { recursive: true });
+        const link = path.join(work, 'fixture-source');
+        fs.symlinkSync(real, link, 'dir');
+        const out = temporary('symlink-out');
+
+        const result = await buildSource(link, { outRoot: out });
+        expect(result.id).toBe('fixture-source');
+        expect(fs.existsSync(path.join(result.outDir, 'index.cjs'))).toBe(true);
+        expect(fs.existsSync(path.join(result.outDir, 'client.mjs'))).toBe(true);
+        // 依赖策略没有因符号链接而放水：走链接路径 import 未声明的包照样拒绝。
+        fs.appendFileSync(path.join(real, 'main', 'index.ts'), "\nimport 'left-pad';\n");
+        await expect(buildSource(link, { outRoot: out })).rejects.toThrow(/left-pad 没有写进/);
+    }, 60_000);
 
     const electronBinary = (() => {
         try {
@@ -186,8 +205,8 @@ describe('dev/sources/build.mjs builds a source directory into a mod directory',
         // ELECTRON_RUN_AS_NODE: no window and no GPU process, only Node with Electron's asar support.
         const { titles, probe } = runMain(electronBinary as string, outDir, { ELECTRON_RUN_AS_NODE: '1' });
         expect(titles).toContain('晴天 · worker:bundle:晴天:2');
-        expect(probe.depsFrom).toBe(path.join(outDir, asarName, 'node_modules', 'fixture-asar-dep', 'index.cjs'));
-        expect(probe.resolved).toBe(path.join(outDir, asarName, 'node_modules', 'fixture-asar-dep', 'module', 'alpha.cjs'));
+        expect(probe.depsFrom).toBe(path.join(fs.realpathSync(outDir), asarName, 'node_modules', 'fixture-asar-dep', 'index.cjs'));
+        expect(probe.resolved).toBe(path.join(fs.realpathSync(outDir), asarName, 'node_modules', 'fixture-asar-dep', 'module', 'alpha.cjs'));
     });
 
     it('builds the same output again with nothing changed, and keeps the stamp as it was', async () => {

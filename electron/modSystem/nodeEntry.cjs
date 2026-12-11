@@ -6,6 +6,7 @@
 
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 
 const { createModApi, createModDataStore, DATA_MAX_BYTES } = require('./modApi.cjs');
@@ -21,15 +22,26 @@ const { channels: IPC } = require('./foliumShared.json');
  * entry file. Clearing only the entry left a mod's own helper modules cached,
  * so editing them and hitting "reload" kept running the previous code — the
  * Node-side twin of the ES module map problem the client URLs solve with a
- * digest. Windows paths are compared case-insensitively because require.cache
- * keys and readdir paths can disagree on case.
+ * digest. require.cache keys are realpaths, so a directory reached through a
+ * symlink (macOS's `/var` is `/private/var`) is cleared under both its resolved
+ * and its canonical name. Windows paths are compared case-insensitively because
+ * require.cache keys and readdir paths can disagree on case.
  */
 const purgeModuleCache = (dirPath) => {
-    const prefix = path.resolve(dirPath) + path.sep;
+    const realpath = fs.realpathSync.native ?? fs.realpathSync;
+    const resolved = path.resolve(dirPath);
+    let canonical = resolved;
+    try {
+        canonical = realpath(dirPath);
+    } catch {
+        // The directory is gone, or is not on disk yet: the resolved name still
+        // clears every key that was cached under that spelling.
+    }
     const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
-    const normalizedPrefix = normalize(prefix);
+    // Both spellings keep path.sep, so `/foo` is not matched while deleting `/foobar`.
+    const prefixes = [...new Set([resolved, canonical])].map((value) => normalize(value + path.sep));
     Object.keys(require.cache).forEach((cached) => {
-        if (normalize(cached).startsWith(normalizedPrefix)) {
+        if (prefixes.some((prefix) => normalize(cached).startsWith(prefix))) {
             delete require.cache[cached];
         }
     });
