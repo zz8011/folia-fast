@@ -63,21 +63,33 @@ const build = (overrides: Record<string, unknown> = {}) => {
 
 describe('where crash reports are written', () => {
     it('puts them beside the executable when that directory takes a write', () => {
-        const { crashLog, exeDir } = build();
-        expect(crashLog.dir).toBe(path.join(exeDir, 'logs'));
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'linux' });
+        try {
+            const { crashLog, exeDir } = build();
+            expect(crashLog.dir).toBe(path.join(exeDir, 'logs'));
+        } finally {
+            Object.defineProperty(process, 'platform', platform);
+        }
     });
 
     it('falls back to userData when the install directory refuses one', () => {
-        const exeDir = path.join(workspace, 'readonly');
-        fs.mkdirSync(exeDir, { recursive: true });
-        const userData = path.join(workspace, 'userData');
-        // A `.deb` under root-owned /opt and a read-only AppImage mount both land here, so this is
-        // the ordinary case on Linux rather than an edge one.
-        vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => { throw new Error('EACCES'); });
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'linux' });
+        try {
+            const exeDir = path.join(workspace, 'readonly');
+            fs.mkdirSync(exeDir, { recursive: true });
+            const userData = path.join(workspace, 'userData');
+            // A `.deb` under root-owned /opt and a read-only AppImage mount both land here, so this is
+            // the ordinary case on Linux rather than an edge one.
+            vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => { throw new Error('EACCES'); });
 
-        const dir = resolveCrashLogDir(fakeApp({ exe: path.join(exeDir, 'Folia'), userData }));
+            const dir = resolveCrashLogDir(fakeApp({ exe: path.join(exeDir, 'Folia'), userData }));
 
-        expect(dir).toBe(path.join(userData, 'logs'));
+            expect(dir).toBe(path.join(userData, 'logs'));
+        } finally {
+            Object.defineProperty(process, 'platform', platform);
+        }
     });
 
     it('never writes into a macOS bundle, because that would break its signature', () => {

@@ -39,8 +39,26 @@ export const VENDOR_PLACEHOLDER = './__folia_vendor_file__.mjs';
 /** vendor 文件里一个说明符的导出名：十六进制编码，确定、是合法的标识符。 */
 export const vendorKey = (specifier) => `v_${Buffer.from(specifier, 'utf8').toString('hex')}`;
 
+/** Realpath on every platform this runs on; the `.native` variant when Node has it. */
+const realpath = fs.realpathSync.native ?? fs.realpathSync;
+
+/**
+ * Canonicalizes a path for a boundary check. macOS's `/var` is `/private/var`, Linux tmpdirs are
+ * often symlinks, and rolldown hands the plugin an importer in realpath form while `sourceDir` stays
+ * in the spelling it was given — comparing the two spellings directly lets the dependency policy be
+ * bypassed. A path that does not exist yet (or an id carrying a query suffix) falls back to
+ * `path.resolve`, which is the best spelling available for it.
+ */
+const canonicalizePath = (candidate) => {
+    try { return realpath(candidate); } catch { return path.resolve(candidate); }
+};
+
 const isInside = (file, dir) => {
-    const relative = path.relative(dir, file);
+    const from = canonicalizePath(file);
+    const into = canonicalizePath(dir);
+    // Windows drive-letter case must not be a way around the host-dir boundary.
+    const compare = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    const relative = path.relative(compare(into), compare(from));
     return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 };
 
